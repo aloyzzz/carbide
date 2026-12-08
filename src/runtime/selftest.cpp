@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <iomanip>
+#include <memory>
 #include <random>
 #include <sstream>
 
@@ -47,6 +48,31 @@ SelfTestReport run_startup_selftest(ExecContext& ctx) {
     SelfTestReport report;
     report.all_passed = true;
 
+#ifdef CARBIDE_USE_SYCL
+    std::unique_ptr<sycl::queue> local_q;
+    if (!ctx.queue) {
+        local_q = std::make_unique<sycl::queue>(sycl::gpu_selector_v, sycl::property::queue::in_order{});
+        ctx.queue = local_q.get();
+    }
+#endif
+
+    StaticArena arena;
+#ifdef CARBIDE_USE_SYCL
+    arena.init_device(*ctx.queue, 48ULL * 1024ULL * 1024ULL);
+#else
+    arena.init_host(48ULL * 1024ULL * 1024ULL);
+#endif
+
+    // Pre-allocate W4A8 scratch in arena for zero-alloc linear_forward
+    auto saved_i8  = ctx.w4a8_a_i8;
+    auto saved_sc  = ctx.w4a8_a_sc;
+    auto saved_cap = ctx.w4a8_cap_elems;
+    auto saved_r   = ctx.w4a8_cap_rows;
+    ctx.w4a8_cap_elems = 64ULL * 512ULL;
+    ctx.w4a8_cap_rows  = 64;
+    ctx.w4a8_a_i8      = arena.alloc<int8_t>(ctx.w4a8_cap_elems);
+    ctx.w4a8_a_sc      = arena.alloc<float>(ctx.w4a8_cap_rows);
+
     std::mt19937 rng(2026);
     std::normal_distribution<float> dist(0.0f, 0.5f);
 
@@ -60,8 +86,18 @@ SelfTestReport run_startup_selftest(ExecContext& ctx) {
         A_f32[i] = dist(rng);
         A_h[i]   = half_t::from_float(A_f32[i]);
     }
+    half_t* A_dev = arena.alloc<half_t>(M * K);
+    arena.copy_from_host(A_dev, A_h.data(), static_cast<size_t>(M) * K * sizeof(half_t));
+    half_t* Out_dev = arena.alloc<half_t>(M * N);
+
     std::vector<float> W_f32(N * K);
     for (float& v : W_f32) v = dist(rng) * 0.25f;
+
+    auto readback = [&](int count) {
+        std::vector<half_t> host_out(count);
+        arena.copy_to_host(host_out.data(), Out_dev, static_cast<size_t>(count) * sizeof(half_t));
+        return host_out;
+    };
 
     // 1. Lossless Q4_K -> W4_B60_VNNI2_G32 (M=1 Decode & M=16 Prefill)
     {
@@ -73,14 +109,14 @@ SelfTestReport run_startup_selftest(ExecContext& ctx) {
             dequantize_row_q4_k(blocks.data() + r * nb, deq_w.data() + r * K, K);
         }
         auto repacked = repack_q4_k_to_b60_vnni2_g32(blocks.data(), N, K, "test_q4k");
-        auto view = repacked.view();
+        auto view = repacked.upload_to_arena(arena);
 
         std::vector<float> ref_m1(N, 0.0f);
         for (int n = 0; n < N; ++n) {
             for (int k = 0; k < K; ++k) ref_m1[n] += A_h[k].to_float() * deq_w[n * K + k];
         }
-        std::vector<half_t> got_m1(N);
-        kernels::linear_forward(ctx, A_h.data(), view, nullptr, got_m1.data(), 1);
+        kernels::linear_forward(ctx, A_dev, view, nullptr, Out_dev, 1);
+        auto got_m1 = readback(N);
 
         KernelCheckResult res{"Q4_K -> W4_B60_VNNI2_G32 (M=1)", false, 0.0, 0.0};
         compare_fp32_vs_half(ref_m1, got_m1, res.max_abs_err, res.cosine_sim);
@@ -94,8 +130,8 @@ SelfTestReport run_startup_selftest(ExecContext& ctx) {
             for (int n = 0; n < N; ++n)
                 for (int k = 0; k < K; ++k)
                     ref_m16[m * N + n] += A_h[m * K + k].to_float() * deq_w[n * K + k];
-        std::vector<half_t> got_m16(M * N);
-        kernels::linear_forward(ctx, A_h.data(), view, nullptr, got_m16.data(), M);
+        kernels::linear_forward(ctx, A_dev, view, nullptr, Out_dev, M);
+        auto got_m16 = readback(M * N);
 
         KernelCheckResult res16{"Q4_K -> W4_B60_VNNI2_G32 (M=16)", false, 0.0, 0.0};
         compare_fp32_vs_half(ref_m16, got_m16, res16.max_abs_err, res16.cosine_sim);
@@ -119,7 +155,7 @@ SelfTestReport run_startup_selftest(ExecContext& ctx) {
             dequantize_row_q4_k(bu.data() + r * nb, deq_u.data() + r * K, K);
         }
         auto repacked = repack_q4_k_swiglu_b60_vnni2_g32(bg.data(), bu.data(), N, K, "test_swiglu");
-        auto view = repacked.view();
+        auto view = repacked.upload_to_arena(arena);
 
         std::vector<float> ref(N, 0.0f);
         for (int n = 0; n < N; ++n) {
@@ -131,8 +167,8 @@ SelfTestReport run_startup_selftest(ExecContext& ctx) {
             }
             ref[n] = (g / (1.0f + std::exp(-g))) * u;
         }
-        std::vector<half_t> got(N);
-        kernels::fused_swiglu_forward(ctx, A_h.data(), view, got.data(), 1);
+        kernels::fused_swiglu_forward(ctx, A_dev, view, Out_dev, 1);
+        auto got = readback(N);
 
         KernelCheckResult res{"Q4_K Fused Gate+Up+SwiGLU (M=1)", false, 0.0, 0.0};
         compare_fp32_vs_half(ref, got, res.max_abs_err, res.cosine_sim);
@@ -151,13 +187,13 @@ SelfTestReport run_startup_selftest(ExecContext& ctx) {
             dequantize_row_q6_k(blocks.data() + r * nb, deq_w.data() + r * K, K);
         }
         auto repacked = repack_q6_k_to_b60_vnni2(blocks.data(), N, K, "test_q6k");
-        auto view = repacked.view();
+        auto view = repacked.upload_to_arena(arena);
 
         std::vector<float> ref(N, 0.0f);
         for (int n = 0; n < N; ++n)
             for (int k = 0; k < K; ++k) ref[n] += A_h[k].to_float() * deq_w[n * K + k];
-        std::vector<half_t> got(N);
-        kernels::linear_forward(ctx, A_h.data(), view, nullptr, got.data(), 1);
+        kernels::linear_forward(ctx, A_dev, view, nullptr, Out_dev, 1);
+        auto got = readback(N);
 
         KernelCheckResult res{"Q6_K -> Q6_K_B60_VNNI2 (Lossless)", false, 0.0, 0.0};
         compare_fp32_vs_half(ref, got, res.max_abs_err, res.cosine_sim);
@@ -176,13 +212,13 @@ SelfTestReport run_startup_selftest(ExecContext& ctx) {
             dequantize_row_q8_0(blocks.data() + r * nb, deq_w.data() + r * K, K);
         }
         auto repacked = repack_q8_0_to_b60_vnni2(blocks.data(), N, K, "test_q8_0");
-        auto view = repacked.view();
+        auto view = repacked.upload_to_arena(arena);
 
         std::vector<float> ref(N, 0.0f);
         for (int n = 0; n < N; ++n)
             for (int k = 0; k < K; ++k) ref[n] += A_h[k].to_float() * deq_w[n * K + k];
-        std::vector<half_t> got(N);
-        kernels::linear_forward(ctx, A_h.data(), view, nullptr, got.data(), 1);
+        kernels::linear_forward(ctx, A_dev, view, nullptr, Out_dev, 1);
+        auto got = readback(N);
 
         KernelCheckResult res{"Q8_0 -> Q8_0_B60_VNNI2 (Lossless)", false, 0.0, 0.0};
         compare_fp32_vs_half(ref, got, res.max_abs_err, res.cosine_sim);
@@ -213,15 +249,15 @@ SelfTestReport run_startup_selftest(ExecContext& ctx) {
             }
         }
         auto repacked = repack_w4_to_b60_vnni4(w_i4.data(), w_sc.data(), N, K, G, "test_w4a8");
-        auto view = repacked.view();
+        auto view = repacked.upload_to_arena(arena);
 
         std::vector<float> ref(M * N, 0.0f);
         for (int m = 0; m < M; ++m)
             for (int n = 0; n < N; ++n)
                 for (int k = 0; k < K; ++k)
                     ref[m * N + n] += A_h[m * K + k].to_float() * deq_w[n * K + k];
-        std::vector<half_t> got(M * N);
-        kernels::linear_forward(ctx, A_h.data(), view, nullptr, got.data(), M);
+        kernels::linear_forward(ctx, A_dev, view, nullptr, Out_dev, M);
+        auto got = readback(M * N);
 
         KernelCheckResult res{"W4A8_B60_VNNI4_G32 (s8 DPAS)", false, 0.0, 0.0};
         compare_fp32_vs_half(ref, got, res.max_abs_err, res.cosine_sim);
@@ -230,6 +266,144 @@ SelfTestReport run_startup_selftest(ExecContext& ctx) {
         report.checks.push_back(res);
     }
 
+    // 6. Expert-Grouped Batched MoE Parity (M = 1, 3, 8, 64) vs FP32 exact dequantized reference
+    {
+        const int E = 8, K_top = 2, H_m = 256, N_ff = 256;
+        const int nb_h = H_m / 256;
+        const int nb_f = N_ff / 256;
+        const int max_m = 64;
+
+        std::vector<std::vector<float>> deq_g(E + 1, std::vector<float>(N_ff * H_m));
+        std::vector<std::vector<float>> deq_u(E + 1, std::vector<float>(N_ff * H_m));
+        std::vector<std::vector<float>> deq_d(E + 1, std::vector<float>(H_m * N_ff));
+        std::vector<PackedWeightMatrix> gu_mats(E + 1), dn_mats(E + 1);
+
+        std::normal_distribution<float> wdist(0.0f, 0.04f);
+        for (int e = 0; e <= E; ++e) {
+            std::vector<float> fg(N_ff * H_m), fu(N_ff * H_m), fd(H_m * N_ff);
+            for (float& v : fg) v = wdist(rng);
+            for (float& v : fu) v = wdist(rng);
+            for (float& v : fd) v = wdist(rng);
+
+            std::vector<BlockQ4K> bg(N_ff * nb_h), bu(N_ff * nb_h), bd(H_m * nb_f);
+            for (int r = 0; r < N_ff; ++r) {
+                quantize_row_q4_k(fg.data() + r * H_m, bg.data() + r * nb_h, H_m);
+                quantize_row_q4_k(fu.data() + r * H_m, bu.data() + r * nb_h, H_m);
+                dequantize_row_q4_k(bg.data() + r * nb_h, deq_g[e].data() + r * H_m, H_m);
+                dequantize_row_q4_k(bu.data() + r * nb_h, deq_u[e].data() + r * H_m, H_m);
+            }
+            for (int r = 0; r < H_m; ++r) {
+                quantize_row_q4_k(fd.data() + r * N_ff, bd.data() + r * nb_f, N_ff);
+                dequantize_row_q4_k(bd.data() + r * nb_f, deq_d[e].data() + r * N_ff, N_ff);
+            }
+            gu_mats[e] = repack_q4_k_swiglu_b60_vnni2_g32(bg.data(), bu.data(), N_ff, H_m).upload_to_arena(arena);
+            dn_mats[e] = repack_q4_k_to_b60_vnni2_g32(bd.data(), H_m, N_ff).upload_to_arena(arena);
+        }
+
+        MoELayerDeviceTable tbl;
+        tbl.gu_format      = QuantFormat::W4_B60_SWIGLU_VNNI2_G32;
+        tbl.down_format    = QuantFormat::W4_B60_VNNI2_G32;
+        tbl.group_size     = 32;
+        tbl.shared_bundled = true;
+        tbl.shared_gated   = false;
+
+        std::vector<const uint8_t*> gu_d(E + 1), dn_d(E + 1);
+        std::vector<const half_t*> gu_s(E + 1), gu_z(E + 1), dn_s(E + 1), dn_z(E + 1);
+        for (int e = 0; e <= E; ++e) {
+            gu_d[e] = gu_mats[e].data; gu_s[e] = gu_mats[e].scales; gu_z[e] = gu_mats[e].szps;
+            dn_d[e] = dn_mats[e].data; dn_s[e] = dn_mats[e].scales; dn_z[e] = dn_mats[e].szps;
+        }
+        auto up_ptrs = [&](auto& vec) {
+            using P = typename std::decay_t<decltype(vec)>::value_type;
+            P* p = arena.alloc<P>(vec.size());
+            arena.copy_from_host(p, vec.data(), vec.size() * sizeof(P));
+            return p;
+        };
+        tbl.gu_data = up_ptrs(gu_d); tbl.gu_scales = up_ptrs(gu_s); tbl.gu_szps = up_ptrs(gu_z);
+        tbl.dn_data = up_ptrs(dn_d); tbl.dn_scales = up_ptrs(dn_s); tbl.dn_szps = up_ptrs(dn_z);
+
+        MoEBatchedScratch mbs;
+        const int e_pad = 256;
+        mbs.expert_counts      = arena.alloc<int32_t>(e_pad);
+        mbs.expert_offsets     = arena.alloc<int32_t>(e_pad);
+        mbs.active_experts     = arena.alloc<int32_t>(e_pad);
+        mbs.num_active_experts = arena.alloc<int32_t>(1);
+        mbs.sorted_pair_idx    = arena.alloc<int32_t>(max_m * K_top + 16);
+        mbs.inter_buf          = arena.alloc<half_t>(static_cast<size_t>(max_m) * (K_top + 1) * N_ff);
+        mbs.pair_out           = arena.alloc<half_t>(static_cast<size_t>(max_m) * (K_top + 1) * H_m);
+
+        std::vector<half_t> x_host(static_cast<size_t>(max_m) * H_m);
+        std::vector<half_t> res_host(static_cast<size_t>(max_m) * H_m);
+        for (size_t i = 0; i < x_host.size(); ++i) {
+            x_host[i]   = half_t::from_float(dist(rng) * 0.5f);
+            res_host[i] = half_t::from_float(dist(rng) * 0.1f);
+        }
+        std::vector<int32_t> ids_host(max_m * K_top + 16, 0);
+        std::vector<float>   wts_host(max_m * K_top, 0.0f);
+        for (int m = 0; m < max_m; ++m) {
+            ids_host[m * K_top + 0] = (m * 3) % E;
+            ids_host[m * K_top + 1] = (m * 3 + 5) % E;
+            wts_host[m * K_top + 0] = 0.65f;
+            wts_host[m * K_top + 1] = 0.35f;
+        }
+
+        half_t*  x_dev   = arena.alloc<half_t>(x_host.size());
+        half_t*  res_dev = arena.alloc<half_t>(res_host.size());
+        int32_t* ids_dev = arena.alloc<int32_t>(ids_host.size());
+        float*   wts_dev = arena.alloc<float>(wts_host.size());
+        arena.copy_from_host(x_dev, x_host.data(), x_host.size() * sizeof(half_t));
+        arena.copy_from_host(ids_dev, ids_host.data(), ids_host.size() * sizeof(int32_t));
+        arena.copy_from_host(wts_dev, wts_host.data(), wts_host.size() * sizeof(float));
+
+        for (int tm : {1, 3, 8, 64}) {
+            arena.copy_from_host(res_dev, res_host.data(), static_cast<size_t>(tm) * H_m * sizeof(half_t));
+            kernels::moe_grouped_batched_forward(
+                ctx, x_dev, tbl, ids_dev, wts_dev, mbs, res_dev, tm, E, K_top, H_m, N_ff, true);
+
+            std::vector<half_t> got(static_cast<size_t>(tm) * H_m);
+            arena.copy_to_host(got.data(), res_dev, got.size() * sizeof(half_t));
+
+            // FP32 exact reference
+            std::vector<float> ref(static_cast<size_t>(tm) * H_m, 0.0f);
+            for (int m = 0; m < tm; ++m) {
+                for (int h = 0; h < H_m; ++h) ref[m * H_m + h] = res_host[m * H_m + h].to_float();
+                for (int slot = 0; slot <= K_top; ++slot) {
+                    int e = (slot < K_top) ? ids_host[m * K_top + slot] : E;
+                    float rw = (slot < K_top) ? wts_host[m * K_top + slot] : 1.0f;
+                    std::vector<float> mid(N_ff, 0.0f);
+                    for (int n = 0; n < N_ff; ++n) {
+                        float g = 0.0f, u = 0.0f;
+                        for (int k = 0; k < H_m; ++k) {
+                            float xv = x_host[m * H_m + k].to_float();
+                            g += xv * deq_g[e][n * H_m + k];
+                            u += xv * deq_u[e][n * H_m + k];
+                        }
+                        mid[n] = (g / (1.0f + std::exp(-g))) * u;
+                    }
+                    for (int h = 0; h < H_m; ++h) {
+                        float acc = 0.0f;
+                        for (int n = 0; n < N_ff; ++n) acc += mid[n] * deq_d[e][h * N_ff + n];
+                        ref[m * H_m + h] += rw * acc;
+                    }
+                }
+            }
+
+            KernelCheckResult res{"Batched MoE Grouped (M=" + std::to_string(tm) + ")", false, 0.0, 0.0};
+            compare_fp32_vs_half(ref, got, res.max_abs_err, res.cosine_sim);
+            res.passed = (res.cosine_sim >= 0.9998 && res.max_abs_err < 1e-2);
+            report.all_passed &= res.passed;
+            report.checks.push_back(res);
+        }
+    }
+
+    ctx.w4a8_a_i8      = saved_i8;
+    ctx.w4a8_a_sc      = saved_sc;
+    ctx.w4a8_cap_elems = saved_cap;
+    ctx.w4a8_cap_rows  = saved_r;
+
+#ifdef CARBIDE_USE_SYCL
+    if (local_q) ctx.queue = nullptr;
+#endif
     return report;
 }
 

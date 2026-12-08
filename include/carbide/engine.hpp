@@ -1,67 +1,45 @@
 #pragma once
 
+#include "carbide/gguf.hpp"
 #include "carbide/kernels.hpp"
 #include "carbide/kv_cache.hpp"
 #include "carbide/l0_graph.hpp"
 #include "carbide/memory.hpp"
 #include "carbide/model_config.hpp"
+#include "carbide/mtp.hpp"
+#include "carbide/profiler.hpp"
 #include "carbide/repacker.hpp"
+#include "carbide/tokenizer.hpp"
 #include "carbide/types.hpp"
 
+#include <array>
+#include <functional>
+#include <future>
 #include <string>
 #include <vector>
 
 namespace carbide {
 
-// ============================================================================
-// Per-Layer Quantized Weights (Supports Q4_K_M, Q4_K_L, AutoRound, MoE, Qwen4)
-// ============================================================================
-struct TransformerLayerWeights {
-    LayerType type = LayerType::STANDARD_GQA;
-
-    // Pre-attention & post-attention RMSNorm weights
-    const half_t* input_layernorm    = nullptr; // [H]
-    const half_t* post_attn_layernorm = nullptr; // [H]
-
-    // Attention projections:
-    //   - If fused_qkv is populated (Q, K, V all same format), runs single Fused_QKV_Linear.
-    //   - In Q4_K_M / Q4_K_L where attn_v is elevated to Q6_K while Q/K are Q4_K,
-    //     runs Q/K in W4_B60_VNNI2_G32 and V in lossless Q6_K_B60_VNNI2!
-    bool has_fused_qkv = false;
-    PackedWeightMatrix w_qkv;
-    PackedWeightMatrix w_q;
-    PackedWeightMatrix w_k;
-    PackedWeightMatrix w_v; // Q6_K_B60_VNNI2 in Q4_K_M & Q4_K_L
-    PackedWeightMatrix w_o; // W4_B60_VNNI2_G32
-
-    // Optional Qwen3/4 per-head QK-Norm weights
-    const half_t* q_norm = nullptr; // [D]
-    const half_t* k_norm = nullptr; // [D]
-
-    // Dense FFN (Qwen2.5 / Qwen3 Dense):
-    //   - Interleaved Gate+Up W4_B60_SWIGLU_VNNI2_G32 (256B coalesced burst loads)
-    //   - DownProj in W4_B60_VNNI2_G32 or Q6_K_B60_VNNI2 (Q4_K_M/Q4_K_L sensitive layers)
-    PackedWeightMatrix w_gate_up_swiglu;
-    PackedWeightMatrix w_down;
-
-    // MoE FFN (Qwen3-MoE / Qwen4-Hybrid)
-    PackedWeightMatrix w_router; // [num_experts, H] F16
-    std::vector<PackedWeightMatrix> experts_gate_up;
-    std::vector<PackedWeightMatrix> experts_down;
-    PackedWeightMatrix shared_gate_up;
-    PackedWeightMatrix shared_down;
-};
-
 struct QwenModelWeights {
     QwenModelConfig config;
     StaticArena weight_arena;
+    StaticArena host_embd_arena;     // Host-resident token_embd (0 VRAM when untied from lm_head)
+    bool token_embd_on_host = false;
 
-    PackedWeightMatrix token_embd; // Q6_K (Q4_K_M) or Q8_0 (Q4_K_L) or F16
+    PackedWeightMatrix token_embd; // Q6_K (Q4_K_M) or Q8_0 (Q4_K_L) or F16 or W4
     PackedWeightMatrix lm_head;    // Q6_K (Q4_K_M) or Q8_0 (Q4_K_L) or F16
     const half_t* final_norm = nullptr; // [H]
 
+    // Qwen4 Final Hyper-Connection Head (collapses 4-branch R -> [H] before lm_head)
+    bool               has_output_hc  = false;
+    const half_t*      output_hc_norm = nullptr; // [hc * H]
+    PackedWeightMatrix output_hc_down;           // [hc_lr, hc * H]
+    PackedWeightMatrix output_hc_up;             // [hc * H, hc_lr]
+
     std::vector<TransformerLayerWeights> layers;
-    size_t total_weight_bytes = 0;
+    MTPHeadWeights mtp_head; // Optional 1-layer W4A16 MTP speculative draft head
+    size_t total_weight_bytes            = 0;
+    size_t active_weight_bytes_per_token = 0; // Accurate for MoE decode roofline
 };
 
 // ============================================================================
@@ -93,17 +71,51 @@ public:
     // Initialize from a repacked .b60w4 file
     bool init_from_b60w4(const std::string& b60w4_path, std::string& err_out);
 
+    // Initialize directly from a GGUF file (Qwen2.5, Qwen3 Dense/MoE, Qwen4 Hybrid)
+    // Automatically loads BPE tokenizer, repacks Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS/IQ4_NL to B60 VNNI-2
+    bool init_from_gguf(const std::string& gguf_path, int max_context_override, std::string& err_out,
+                        const std::string& ple_gguf_path = "", int mtp_depth_override = -1,
+                        const std::string& mtp_gguf_path = "", bool strict_vram = false);
+
     // Reset KV cache and GDN state for a new conversation
     void reset_state();
+    // Invalidate cached multi-turn prefix checkpoint (forces fresh prefill on next generate)
+    void clear_prefix_cache();
+    int  prefix_cache_hits() const { return prefix_cache_hits_; }
 
     // Forward pass for `M` tokens starting at `start_pos`. Returns logits [vocab_size] for the last token.
     std::vector<float> forward(const std::vector<int32_t>& tokens, int start_pos);
 
-    // Chunked prefill + autoregressive decode loop
+    // Batched forward pass returning logits [M][vocab_size] for all M tokens (used by MTP verification)
+    std::vector<std::vector<float>> forward_batch_logits(
+        const std::vector<int32_t>& tokens, int start_pos, bool use_spec_slots = true);
+
+    // Testing hook: force draft token mismatches on every speculative round to stress rollback
+    void set_force_mtp_mismatch(bool force) { force_mtp_mismatch_ = force; }
+    bool mtp_enabled() const { return weights_.mtp_head.enabled; }
+
+    // Two-level performance diagnosis mode (OFF, SUMMARY=graph-preserving, OPS=GPU-synced per-op)
+    void set_diagnose_level(DiagnoseLevel lvl) { diagnose_level_ = lvl; }
+    DiagnoseLevel diagnose_level() const { return diagnose_level_; }
+    const DiagnoseReport& last_diagnose_report() const { return diag_report_; }
+    double estimated_decode_roofline_tok_s() const;
+
+    // Chunked prefill + autoregressive decode loop (uses MTP if cfg.mtp_depth > 0)
     std::vector<int32_t> generate(
         const std::vector<int32_t>& prompt_tokens,
         int max_new_tokens,
         const SamplingConfig& sampling);
+
+    // Full generation with timing, MTP telemetry, and optional per-token streaming callback
+    std::vector<int32_t> generate_with_stats(
+        const std::vector<int32_t>& prompt_tokens,
+        int max_new_tokens,
+        const SamplingConfig& sampling,
+        GenerationStats& stats_out,
+        int mtp_depth_override = -1,
+        std::function<void(int32_t)> on_token = nullptr);
+
+    const Tokenizer& tokenizer() const { return tokenizer_; }
 
     // Sample next token from logits using Qwen temperature / top-k / top-p / presence penalty
     int32_t sample_token(
@@ -114,33 +126,151 @@ public:
 
     const QwenModelConfig& config() const { return weights_.config; }
     size_t weight_bytes() const { return weights_.total_weight_bytes; }
+    size_t active_weight_bytes() const { return weights_.active_weight_bytes_per_token; }
     size_t scratch_bytes() const { return scratch_arena_.used_bytes(); }
 
     // Print B60 VRAM budget & roofline estimate for this model + quant profile
     std::string vram_and_roofline_report() const;
 
 private:
+    void init_backend_queue();
+    void init_arena(StaticArena& arena, size_t bytes);
+    void build_moe_device_table(TransformerLayerWeights& lw, const QwenModelConfig& cfg);
     void init_scratch_and_kv();
-    void run_layer(int layer_idx, int kv_layer_idx, int start_pos, int M);
+    void prepare_ple_embeddings(const int32_t* tokens, int M);
+    void compute_ple_row_into(int32_t tok, int32_t prev0, int32_t prev1, half_t* dst_m);
+    void start_ple_prefetch_slot(int slot, int32_t tok, int32_t prev0, int32_t prev1);
+    void run_layer_weights(
+        const TransformerLayerWeights& lw, int gdn_idx, int kv_layer_idx,
+        int start_pos, int M, const int32_t* dev_start_pos = nullptr,
+        const uint32_t* gdn_src_slots = nullptr, const uint32_t* gdn_dst_slots = nullptr);
+    void run_layer(
+        int layer_idx, int kv_layer_idx, int start_pos, int M,
+        const int32_t* dev_start_pos = nullptr,
+        const uint32_t* gdn_src_slots = nullptr, const uint32_t* gdn_dst_slots = nullptr);
+    void run_decode_m1_body(int start_pos, const int32_t* dev_start_pos, int sample_mode,
+                            const SamplingConfig* sampling = nullptr, uint32_t rng_seed = 42,
+                            const MutableDecodeArgs* dev_args = nullptr);
+    void run_verify_body(int start_pos, int M, const int32_t* dev_start_pos,
+                         const uint32_t* gdn_src_slots, const uint32_t* gdn_dst_slots,
+                         bool gpu_argmax = false);
+    std::vector<int32_t> forward_batch_sampled(
+        const std::vector<int32_t>& tokens, int start_pos,
+        const SamplingConfig& sampling, uint64_t& rng_state,
+        bool use_spec_slots = true);
+    void mark_seen_host_tokens(const int32_t* tokens, int count);
+    int32_t forward_decode_greedy(int32_t token_id, int pos);
+    int32_t forward_decode_sampled(int32_t token_id, int pos, const SamplingConfig& sampling, uint64_t& rng_state);
+    void lookup_embeddings_to_device(const int32_t* tokens, int M, half_t* dst_device);
+    int32_t mtp_draft_next(int32_t token_id, int mtp_pos, half_t* h_state_inout);
 
+#ifdef CARBIDE_USE_SYCL
+    std::unique_ptr<sycl::queue> owned_queue_;
+#endif
     ExecContext ctx_;
+    Tokenizer tokenizer_;
     QwenModelWeights weights_;
     StaticArena scratch_arena_;
     PagedKVCache kv_cache_;
     GDNStatePool gdn_pool_;
     DecodeGraphCapture decode_graph_;
+    DecodeGraphCapture verify_graph_;
+    DecodeGraphCapture mtp_draft_graph_;
+    MoEBatchedScratch  moe_batched_scratch_;
+    VerifyParams       host_verify_params_{};
+    VerifyParams*      dev_verify_params_ = nullptr;
+    int                mtp_kv_layer_idx_  = -1;
+    int                mtp_kv_seq_len_    = 0;
 
     // Static scratchpad buffers (allocated once in scratch_arena_, zero runtime allocs)
-    half_t* buf_x_        = nullptr; // [max_chunk, H]
-    half_t* buf_x_norm_   = nullptr; // [max_chunk, H]
-    half_t* buf_qkv_      = nullptr; // [max_chunk, (H_q + 2*H_kv)*D]
-    half_t* buf_attn_out_ = nullptr; // [max_chunk, H_q*D]
-    half_t* buf_mlp_mid_  = nullptr; // [max_chunk, max(N_ff, moe_N_ff)]
-    half_t* buf_logits_   = nullptr; // [vocab_size]
-    half_t* buf_moe_r_    = nullptr; // [max_chunk, num_experts]
-    half_t* buf_moe_tmp_  = nullptr; // [max_chunk, H]
-    int32_t* buf_topk_id_ = nullptr; // [max_chunk, K_top]
-    float*   buf_topk_w_  = nullptr; // [max_chunk, K_top]
+    int32_t* buf_token_ids_ = nullptr; // [max_chunk]
+    half_t*  buf_x_         = nullptr; // [max_chunk, H]
+    half_t*  buf_x_norm_    = nullptr; // [max_chunk, H]
+    half_t*  buf_qkv_       = nullptr; // [max_chunk, (H_q + 2*H_kv)*D]
+    half_t*  buf_q_tmp_     = nullptr; // [max_chunk, H_q*D] (unfused M>1 QKV)
+    half_t*  buf_k_tmp_     = nullptr; // [max_chunk, H_kv*D]
+    half_t*  buf_v_tmp_     = nullptr; // [max_chunk, H_kv*D]
+    half_t*  buf_attn_out_  = nullptr; // [max_chunk, H_q*D]
+    half_t*  buf_mlp_mid_   = nullptr; // [max(chunk*mid_d, (top_k+1)*moe_N_ff)]
+    half_t*  buf_logits_    = nullptr; // [vocab_size]
+    half_t*  buf_moe_r_     = nullptr; // [max_chunk, num_experts]
+    half_t*  buf_moe_tmp_   = nullptr; // [max_chunk, H]
+    int32_t* buf_topk_id_   = nullptr; // [max_chunk, K_top]
+    float*   buf_topk_w_    = nullptr; // [max_chunk, K_top]
+    float*   buf_gdn_alpha_ = nullptr; // [gdn_num_v_heads]
+    float*   buf_gdn_beta_  = nullptr; // [gdn_num_v_heads]
+    // Qwen4 Hyper-Connections, GDN, and Shared-Expert Gate scratchpads
+    half_t*  buf_hc_R_      = nullptr; // [max_chunk, hc * H]
+    half_t*  buf_hc_xn_     = nullptr; // [max_chunk, hc * H]
+    half_t*  buf_hc_lo_     = nullptr; // [max_chunk, hc_lr]
+    half_t*  buf_hc_gate_   = nullptr; // [max_chunk, hc * H]
+    half_t*  buf_hc_inj_    = nullptr; // [max_chunk, hc]
+    half_t*  buf_gdn_z_     = nullptr; // [max_chunk, gdn_v_dim]
+    half_t*  buf_gdn_al_h_  = nullptr; // [max_chunk, gdn_num_v_heads]
+    half_t*  buf_gdn_be_h_  = nullptr; // [max_chunk, gdn_num_v_heads]
+    float*   buf_gdn_conv_  = nullptr; // [gdn_conv_channels]
+    half_t*  buf_shexp_out_ = nullptr; // [max_chunk, H]
+    // Qwen4 External N-Gram PLE host mmap & device scratchpads
+    GGUFFile       ple_gguf_;
+    const uint8_t* ple_table_data_    = nullptr;
+    uint64_t       ple_table_rows_    = 0;
+    GGMLType       ple_table_type_    = GGMLType::IQ4_NL;
+    int32_t        ple_prev_tokens_[2] = {-1, -1};
+    half_t*        buf_ple_emb_       = nullptr; // [max_chunk, H]
+    half_t*        buf_ple_key_       = nullptr; // [max_chunk, hc * H]
+    half_t*        buf_ple_val_       = nullptr; // [max_chunk, H]
+    float*         buf_ple_hist_      = nullptr; // [hc * H * (conv_kernel - 1) * ngram_size]
+    float*         buf_ple_tmp_       = nullptr; // [hc * H * 2] (gated + normed)
+    // MTP speculative draft & batch verify scratchpads
+    half_t*  buf_mtp_h_        = nullptr; // [H] committed/draft hidden state
+    half_t*  buf_mtp_eh_       = nullptr; // [2 * H] concat [norm(emb), norm(h)]
+    half_t*  buf_mtp_tmp_      = nullptr; // [H]
+    half_t*  buf_batch_logits_ = nullptr; // [MAX_VERIFY_SPEC, vocab_size]
+    // GPU Argmax scratchpads (reads back only 4 bytes per greedy decode step!)
+    float*   buf_argmax_val_    = nullptr; // [256] partial max values
+    int32_t* buf_argmax_idx_    = nullptr; // [256] partial max indices
+    int32_t* buf_argmax_out_    = nullptr; // [1] final winning token id
+    int32_t* buf_verify_tokens_ = nullptr; // [MAX_VERIFY_SPEC] GPU-sampled verify token ids
+    uint8_t* buf_seen_tokens_   = nullptr; // [vocab_size] GPU presence-penalty seen-token mask
+    int32_t* buf_seen_tok_tmp_  = nullptr; // [max_chunk] device staging for mark_seen_tokens
+    // Pre-allocated host buffers (zero per-token heap allocations)
+    std::vector<half_t>  host_embd_buf_;
+    std::vector<half_t>  host_ple_emb_;
+    std::vector<float>   host_ple_row_;
+    // Direct-mapped host RAM cache for hot PLE n-gram rows (32K slots x 128 fp16 = ~8 MiB)
+    struct PLECacheEntry {
+        uint64_t row_idx = ~0ULL;
+        half_t   vals[128];
+    };
+    std::vector<PLECacheEntry> ple_row_cache_;
+    // Async PLE prefetch state for overlapping host lookups with GPU MTP drafting
+    std::array<std::future<void>, MAX_VERIFY_SPEC> ple_prefetch_futs_;
+    std::array<int32_t, MAX_VERIFY_SPEC>           ple_prefetch_toks_{};
+    int                                            ple_prefetch_count_ = 0;
+    // Single-user prefix-reuse checkpoint state
+    std::vector<int32_t> cached_prompt_tokens_;
+    std::vector<float>   cached_prompt_logits_;
+    bool                 has_prefix_checkpoint_ = false;
+    int                  prefix_cache_hits_     = 0;
+    int32_t              cached_ple_prev_[2]    = {-1, -1};
+    float*               buf_ple_hist_ckpt_     = nullptr;
+    half_t*              buf_mtp_h_ckpt_        = nullptr;
+    uint8_t*             buf_seen_tokens_ckpt_  = nullptr;
+
+    bool decode_graph_tried_  = false;
+    bool decode_graph_ok_     = false;
+    int  decode_graph_mode_   = 0; // 0=none, 1=logits, 2=greedy_argmax, 3=gpu_sampled
+    int  verify_graph_batch_     = 0;
+    bool verify_graph_tried_     = false;
+    bool verify_graph_ok_        = false;
+    bool verify_graph_argmax_    = false;
+    bool mtp_draft_graph_tried_  = false;
+    bool mtp_draft_graph_ok_     = false;
+    bool force_mtp_mismatch_  = false;
+
+    DiagnoseLevel  diagnose_level_ = DiagnoseLevel::OFF;
+    DiagPhase      diag_phase_     = DiagPhase::PREFILL;
+    DiagnoseReport diag_report_;
 };
 
 // Startup automated numerical verification (Blueprint Section 7.3 — intel/llvm#21741)

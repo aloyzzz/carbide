@@ -44,6 +44,75 @@ void dequantize_row_q4_k(const BlockQ4K* blocks, float* out, int K) {
     }
 }
 
+void dequantize_row_q5_k(const BlockQ5K* blocks, float* out, int K) {
+    const int nb = K / 256;
+    for (int i = 0; i < nb; ++i) {
+        const BlockQ5K& b = blocks[i];
+        const float d    = b.d.to_float();
+        const float dmin = b.dmin.to_float();
+        const uint8_t* ql = b.qs;
+        const uint8_t* qh = b.qh;
+        float* y          = out + i * 256;
+
+        int is = 0;
+        uint8_t u1 = 1, u2 = 2;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc1, m1, sc2, m2;
+            get_scale_min_k4(is + 0, b.scales, sc1, m1);
+            get_scale_min_k4(is + 1, b.scales, sc2, m2);
+            const float d1 = d * sc1, min1 = dmin * m1;
+            const float d2 = d * sc2, min2 = dmin * m2;
+
+            for (int l = 0; l < 32; ++l) {
+                uint8_t q1 = (ql[l] & 0x0F) + ((qh[l] & u1) ? 16 : 0);
+                uint8_t q2 = (ql[l] >> 4)   + ((qh[l] & u2) ? 16 : 0);
+                y[j + l]      = d1 * static_cast<float>(q1) - min1;
+                y[j + 32 + l] = d2 * static_cast<float>(q2) - min2;
+            }
+            ql += 32;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+}
+
+static constexpr int8_t KVALUES_IQ4NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+void dequantize_row_iq4_nl(const BlockIQ4NL* blocks, float* out, int K) {
+    const int nb = K / 32;
+    for (int i = 0; i < nb; ++i) {
+        const float d = blocks[i].d.to_float();
+        const uint8_t* qs = blocks[i].qs;
+        float* y = out + i * 32;
+        for (int j = 0; j < 16; ++j) {
+            y[j + 0]  = d * static_cast<float>(KVALUES_IQ4NL[qs[j] & 0x0F]);
+            y[j + 16] = d * static_cast<float>(KVALUES_IQ4NL[qs[j] >> 4]);
+        }
+    }
+}
+
+void dequantize_row_iq4_xs(const BlockIQ4XS* blocks, float* out, int K) {
+    const int nb = K / 256;
+    for (int i = 0; i < nb; ++i) {
+        const BlockIQ4XS& b = blocks[i];
+        const float d = b.d.to_float();
+        const uint8_t* qs = b.qs;
+        float* y = out + i * 256;
+        for (int ib = 0; ib < 8; ++ib) {
+            int ls = ((b.scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) | (((b.scales_h >> (2 * ib)) & 0x03) << 4);
+            float dl = d * static_cast<float>(ls - 32);
+            for (int j = 0; j < 16; ++j) {
+                y[ib * 32 + j + 0]  = dl * static_cast<float>(KVALUES_IQ4NL[qs[j] & 0x0F]);
+                y[ib * 32 + j + 16] = dl * static_cast<float>(KVALUES_IQ4NL[qs[j] >> 4]);
+            }
+            qs += 16;
+        }
+    }
+}
+
 void dequantize_row_q6_k(const BlockQ6K* blocks, float* out, int K) {
     const int nb = K / 256;
     for (int i = 0; i < nb; ++i) {
@@ -293,8 +362,10 @@ uint64_t ggml_tensor_bytes(GGMLType type, uint64_t n_elems) {
         case GGMLType::Q3_K: return (n_elems / 256) * 110;
         case GGMLType::Q4_K: return (n_elems / 256) * 144;
         case GGMLType::Q5_K: return (n_elems / 256) * 176;
-        case GGMLType::Q6_K: return (n_elems / 256) * 210;
-        case GGMLType::Q8_K: return (n_elems / 256) * 292;
+        case GGMLType::Q6_K:   return (n_elems / 256) * 210;
+        case GGMLType::Q8_K:   return (n_elems / 256) * 292;
+        case GGMLType::IQ4_NL: return (n_elems / 32)  * 18;
+        case GGMLType::IQ4_XS: return (n_elems / 256) * 136;
     }
     return n_elems * 2;
 }
@@ -373,6 +444,33 @@ bool GGUFFile::open(const std::string& path, std::string& err_out) {
             case 10:{ uint64_t v; if (!cur.read(v)) return false; kv_ints[key] = static_cast<int64_t>(v); break; }
             case 11:{ int64_t  v; if (!cur.read(v)) return false; kv_ints[key] = v; break; }
             case 12:{ double   v; if (!cur.read(v)) return false; kv_floats[key] = v; break; }
+            case 9: {
+                // Capture tokenizer string arrays (tokens & merges); skip other arrays
+                uint32_t elem_type = 0;
+                uint64_t count = 0;
+                if (!cur.read(elem_type) || !cur.read(count)) { close(); return false; }
+                if (elem_type == 8 && (key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.merges")) {
+                    auto& arr = kv_string_arrays[key];
+                    arr.resize(static_cast<size_t>(count));
+                    for (uint64_t j = 0; j < count; ++j) {
+                        if (!cur.read_string(arr[j])) { close(); return false; }
+                    }
+                } else if (count <= 64 && (elem_type == 4 || elem_type == 5 || elem_type == 10 || elem_type == 11)) {
+                    auto& arr = kv_int_arrays[key];
+                    arr.resize(static_cast<size_t>(count));
+                    for (uint64_t j = 0; j < count; ++j) {
+                        if (elem_type == 4) { uint32_t v; if (!cur.read(v)) { close(); return false; } arr[j] = v; }
+                        else if (elem_type == 5) { int32_t v; if (!cur.read(v)) { close(); return false; } arr[j] = static_cast<uint64_t>(v); }
+                        else if (elem_type == 10) { uint64_t v; if (!cur.read(v)) { close(); return false; } arr[j] = v; }
+                        else { int64_t v; if (!cur.read(v)) { close(); return false; } arr[j] = static_cast<uint64_t>(v); }
+                    }
+                } else {
+                    for (uint64_t j = 0; j < count; ++j) {
+                        if (!cur.skip_value(elem_type)) { close(); return false; }
+                    }
+                }
+                break;
+            }
             default:
                 if (!cur.skip_value(vtype)) {
                     err_out = "Failed skipping GGUF KV array/value for key: " + key;
@@ -455,6 +553,12 @@ QwenModelConfig GGUFFile::extract_model_config() const {
     cfg.hidden_size       = get_int("embedding_length", 4096);
     cfg.intermediate_size = get_int("feed_forward_length", 12288);
     cfg.num_layers        = get_int("block_count", 36);
+    if (cfg.num_layers > 1) {
+        const std::string last_blk = "blk." + std::to_string(cfg.num_layers - 1) + ".nextn.";
+        if (find_tensor(last_blk + "eh_proj.weight") || find_tensor(last_blk + "enorm.weight")) {
+            cfg.num_layers -= 1; // Trailing block is an embedded NextN MTP head, not a trunk layer
+        }
+    }
     cfg.num_q_heads       = get_int("attention.head_count", 32);
     cfg.num_kv_heads      = get_int("attention.head_count_kv", 8);
     cfg.head_dim          = get_int("attention.key_length", cfg.hidden_size / std::max(1, cfg.num_q_heads));
@@ -477,11 +581,42 @@ QwenModelConfig GGUFFile::extract_model_config() const {
         cfg.arch = QwenArch::QWEN3_DENSE;
         cfg.has_qkv_bias = false;
         cfg.has_qk_norm = true;
-    } else if (arch_str == "qwen4" || arch_str == "qwen35" || arch_str == "qwen3next") {
+    } else if (arch_str == "qwen4" || arch_str == "qwen4exp" || arch_str == "qwen35" || arch_str == "qwen3next") {
         cfg.arch = QwenArch::QWEN4_HYBRID;
         cfg.has_qkv_bias = false;
         cfg.has_qk_norm = true;
-        cfg.zero_centered_norm = true;
+        // GGUF converters for qwen4exp store all norm weights as (1.0 + w) already
+        cfg.zero_centered_norm = false;
+        cfg.has_shared_expert = true;
+        cfg.shared_expert_interm = get_int("expert_shared_feed_forward_length", cfg.moe_intermediate_size);
+        cfg.gdn_num_k_heads = get_int("ssm.group_count", 16);
+        cfg.gdn_num_v_heads = get_int("ssm.time_step_rank", 32);
+        cfg.gdn_head_dim    = get_int("ssm.state_size", 128);
+        cfg.gdn_conv_kernel = get_int("ssm.conv_kernel", 4);
+        cfg.hc_count        = get_int("hyper_connection.count", 4);
+        cfg.hc_lowrank      = get_int("hyper_connection.low_rank", 256);
+        int rope_dim = get_int("rope.dimension_count", cfg.head_dim);
+        if (rope_dim > 0 && cfg.head_dim > 0) {
+            cfg.partial_rotary_factor = static_cast<float>(rope_dim) / static_cast<float>(cfg.head_dim);
+        }
+        // PLE (Per-Layer N-Gram Embedding) metadata
+        auto get_u64_arr = [&](const std::string& suffix) -> std::vector<uint64_t> {
+            for (const std::string& prefix : {arch_str + ".", std::string("qwen4exp."), std::string("qwen4.")}) {
+                auto it = kv_int_arrays.find(prefix + suffix);
+                if (it != kv_int_arrays.end()) return it->second;
+            }
+            return {};
+        };
+        auto ple_layers = get_u64_arr("ple.layers");
+        if (!ple_layers.empty()) cfg.ngram_ple_layer = static_cast<int>(ple_layers[0]);
+        cfg.ple_ngram_size       = get_int("ple.ngram_size", 3);
+        cfg.ple_heads_per_ngram  = get_int("ple.heads_per_ngram", 8);
+        cfg.ple_conv_kernel      = get_int("ple.conv_kernel", 4);
+        cfg.ple_head_dim         = get_int("embedding_length_per_layer_input", 128);
+        cfg.ple_eos_token_id     = get_int("ple.eos_token_id", 248044);
+        cfg.ple_multipliers      = get_u64_arr("ple.layer_multipliers");
+        cfg.ple_head_vocab_sizes = get_u64_arr("ple.head_vocab_sizes");
+        cfg.ple_head_offsets     = get_u64_arr("ple.head_offsets");
     } else {
         cfg.arch = QwenArch::QWEN2_5_DENSE;
         cfg.has_qkv_bias = (find_tensor("blk.0.attn_q.bias") != nullptr);

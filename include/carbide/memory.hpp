@@ -103,6 +103,84 @@ public:
         return ptr;
     }
 
+    // Copies host bytes into arena (handles both USM device memory and host memory)
+    void copy_from_host(void* dst, const void* src, size_t bytes) const {
+        if (bytes == 0) return;
+#ifdef CARBIDE_USE_SYCL
+        if (is_device_ && queue_) {
+            queue_->memcpy(dst, src, bytes).wait();
+            return;
+        }
+#endif
+        std::memcpy(dst, src, bytes);
+    }
+
+    // Async host->device copy (no host sync on in-order SYCL queue)
+    void copy_from_host_async(void* dst, const void* src, size_t bytes) const {
+        if (bytes == 0) return;
+#ifdef CARBIDE_USE_SYCL
+        if (is_device_ && queue_) {
+            queue_->memcpy(dst, src, bytes);
+            return;
+        }
+#endif
+        std::memcpy(dst, src, bytes);
+    }
+
+    // Async device->device copy (used by GDN prefix-reuse checkpointing)
+    void copy_device_to_device_async(void* dst, const void* src, size_t bytes) const {
+        if (bytes == 0 || dst == src) return;
+#ifdef CARBIDE_USE_SYCL
+        if (is_device_ && queue_) {
+            queue_->memcpy(dst, src, bytes);
+            return;
+        }
+#endif
+        std::memcpy(dst, src, bytes);
+    }
+
+    void copy_to_host(void* dst, const void* src, size_t bytes) const {
+        if (bytes == 0) return;
+#ifdef CARBIDE_USE_SYCL
+        if (is_device_ && queue_) {
+            queue_->memcpy(dst, src, bytes).wait();
+            return;
+        }
+#endif
+        std::memcpy(dst, src, bytes);
+    }
+
+    void zero(void* dst, size_t bytes) const {
+        if (!dst || bytes == 0) return;
+#ifdef CARBIDE_USE_SYCL
+        if (is_device_ && queue_) {
+            queue_->memset(dst, 0, bytes).wait();
+            return;
+        }
+#endif
+        std::memset(dst, 0, bytes);
+    }
+
+    // Async device memset (no host sync on in-order SYCL queue)
+    void zero_async(void* dst, size_t bytes) const {
+        if (!dst || bytes == 0) return;
+#ifdef CARBIDE_USE_SYCL
+        if (is_device_ && queue_) {
+            queue_->memset(dst, 0, bytes);
+            return;
+        }
+#endif
+        std::memset(dst, 0, bytes);
+    }
+
+    bool is_device() const {
+#ifdef CARBIDE_USE_SYCL
+        return is_device_;
+#else
+        return false;
+#endif
+    }
+
     void reset() { offset_ = 0; }
     size_t used_bytes() const { return offset_; }
     size_t capacity_bytes() const { return capacity_; }

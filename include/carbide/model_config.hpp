@@ -103,13 +103,22 @@ struct QwenModelConfig {
     int hc_count              = 1;     // 4 for Qwen4 Hyper-Connections
     int hc_lowrank            = 0;     // 256 for Qwen4
     int ngram_ple_layer       = -1;    // 1 (Qwen4-A3B), 2 (Flash-Next)
+    int ple_ngram_size        = 3;
+    int ple_heads_per_ngram   = 8;
+    int ple_conv_kernel       = 4;
+    int ple_head_dim          = 128;
+    int32_t ple_eos_token_id  = 248044;
+    std::vector<uint64_t> ple_multipliers;
+    std::vector<uint64_t> ple_head_vocab_sizes;
+    std::vector<uint64_t> ple_head_offsets;
     int mtp_depth             = 0;     // 2-3 for Qwen4-A3B, 0 for dense
 
     // Runtime engine tuning
-    int chunked_prefill_size  = 1024;
+    int chunked_prefill_size  = 256;
     int kv_page_size          = 16;    // 16 or 32 tokens per page
-    KVQuantMode kv_quant      = KVQuantMode::K8V8;
+    KVQuantMode kv_quant      = KVQuantMode::K8V4; // Stack A default on 24 GiB B60
     bool enable_w4a8_prefill  = true;
+    bool strict_vram          = false; // Abort if weight + scratch > 22.5 GiB
 
     LayerType layer_type(int layer_idx) const {
         if (arch != QwenArch::QWEN4_HYBRID) {

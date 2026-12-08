@@ -93,24 +93,51 @@ RepackedTensorHost repack_w4_to_b60_vnni4(
     const int8_t* w_sym_i4, const half_t* scales, int N, int K, int group_size,
     const std::string& name = "");
 
+// Universal GGUF 2D matrix (or 3D expert slice) -> B60 VNNI-2 / F16 repacker
+// Handles Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, IQ4_XS, BF16, F16, F32 seamlessly!
+RepackedTensorHost repack_gguf_matrix_to_b60(
+    const uint8_t* raw_data, GGMLType type, int N, int K, const std::string& name = "");
+
+// Universal paired Gate + Up (Q4_K, IQ4_XS, Q8_0, etc.) -> interleaved W4_B60_SWIGLU_VNNI2_G32
+RepackedTensorHost repack_gguf_swiglu_to_b60(
+    const uint8_t* gate_raw, GGMLType gate_type,
+    const uint8_t* up_raw,   GGMLType up_type,
+    int N_ff, int K, const std::string& name = "");
+
+// Compact W4 G=128 (0.53125 B/w) GGUF repackers for 24 GB B60 Stack A (IQ4_XS + MTP routed experts)
+RepackedTensorHost repack_gguf_matrix_to_b60_w4_g128(
+    const uint8_t* raw_data, GGMLType type, int N, int K, const std::string& name = "");
+RepackedTensorHost repack_gguf_swiglu_to_b60_w4_g128(
+    const uint8_t* gate_raw, GGMLType gate_type,
+    const uint8_t* up_raw,   GGMLType up_type,
+    int N_ff, int K, const std::string& name = "");
+
+// Convert 1D GGUF norm/bias vector (F32, BF16, or F16) into host half_t vector
+std::vector<half_t> load_gguf_vec_as_fp16(const uint8_t* raw_data, GGMLType type, int len);
+
+// Byte stride of one [N, K] 2D slice inside a 3D stacked GGUF expert tensor [K, N, num_experts]
+size_t ggml_matrix_slice_bytes(GGMLType type, int N, int K);
+
 // ============================================================================
 // .b60w4 Page-Aligned Binary Weight Container (Phase 1)
 // Magic: "B60W4\0\0\0" (0x0000003457303642), all tensor blobs 4 KB aligned.
 // ============================================================================
 constexpr uint64_t B60W4_MAGIC   = 0x0000003457303642ULL;
-constexpr uint32_t B60W4_VERSION = 1;
+constexpr uint32_t B60W4_VERSION = 2;
 
 bool save_b60w4_container(
     const std::string& path,
     const QwenModelConfig& cfg,
     const std::vector<RepackedTensorHost>& tensors,
-    std::string& err_out);
+    std::string& err_out,
+    const std::vector<uint8_t>* tokenizer_blob = nullptr);
 
 bool load_b60w4_container(
     const std::string& path,
     QwenModelConfig& cfg_out,
     std::vector<RepackedTensorHost>& tensors_out,
-    std::string& err_out);
+    std::string& err_out,
+    std::vector<uint8_t>* tokenizer_blob_out = nullptr);
 
 // Direct GGUF (Q4_K_M / Q4_K_L) -> .b60w4 offline conversion pipeline
 bool convert_gguf_to_b60w4(

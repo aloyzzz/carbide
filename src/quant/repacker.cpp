@@ -31,22 +31,22 @@ PackedWeightMatrix RepackedTensorHost::upload_to_arena(StaticArena& arena, const
 
     if (!data.empty()) {
         uint8_t* dst = arena.alloc<uint8_t>(data.size());
-        std::memcpy(dst, data.data(), data.size());
+        arena.copy_from_host(dst, data.data(), data.size());
         m.data = dst;
     }
     if (!data_hi.empty()) {
         uint8_t* dst = arena.alloc<uint8_t>(data_hi.size());
-        std::memcpy(dst, data_hi.data(), data_hi.size());
+        arena.copy_from_host(dst, data_hi.data(), data_hi.size());
         m.data_hi = dst;
     }
     if (!scales.empty()) {
         half_t* dst = arena.alloc<half_t>(scales.size());
-        std::memcpy(dst, scales.data(), scales.size() * sizeof(half_t));
+        arena.copy_from_host(dst, scales.data(), scales.size() * sizeof(half_t));
         m.scales = dst;
     }
     if (!szps.empty()) {
         half_t* dst = arena.alloc<half_t>(szps.size());
-        std::memcpy(dst, szps.data(), szps.size() * sizeof(half_t));
+        arena.copy_from_host(dst, szps.data(), szps.size() * sizeof(half_t));
         m.szps = dst;
     }
     return m;
@@ -506,6 +506,235 @@ RepackedTensorHost repack_w4_to_b60_vnni4(
 }
 
 // ============================================================================
+// 5b. Universal GGUF Matrix / 3D Expert Slice Repackers (Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, IQ4_XS, BF16, F16, F32)
+// ============================================================================
+size_t ggml_matrix_slice_bytes(GGMLType type, int N, int K) {
+    uint64_t elems = static_cast<uint64_t>(N) * static_cast<uint64_t>(K);
+    switch (type) {
+        case GGMLType::F32:    return elems * 4;
+        case GGMLType::F16:
+        case GGMLType::BF16:   return elems * 2;
+        case GGMLType::Q4_K:   return (elems / 256) * sizeof(BlockQ4K);
+        case GGMLType::Q5_K:   return (elems / 256) * sizeof(BlockQ5K);
+        case GGMLType::Q6_K:   return (elems / 256) * sizeof(BlockQ6K);
+        case GGMLType::Q8_0:   return (elems / 32)  * sizeof(BlockQ8_0);
+        case GGMLType::IQ4_NL: return (elems / 32)  * sizeof(BlockIQ4NL);
+        case GGMLType::IQ4_XS: return (elems / 256) * sizeof(BlockIQ4XS);
+        default:               return elems * 2;
+    }
+}
+
+std::vector<half_t> load_gguf_vec_as_fp16(const uint8_t* raw_data, GGMLType type, int len) {
+    std::vector<half_t> out(len);
+    if (type == GGMLType::F16) {
+        std::memcpy(out.data(), raw_data, static_cast<size_t>(len) * sizeof(half_t));
+    } else if (type == GGMLType::F32) {
+        const auto* src = reinterpret_cast<const float*>(raw_data);
+        for (int i = 0; i < len; ++i) out[i] = half_t::from_float(src[i]);
+    } else if (type == GGMLType::BF16) {
+        const auto* src = reinterpret_cast<const uint16_t*>(raw_data);
+        for (int i = 0; i < len; ++i) out[i] = half_t::from_float(bf16_to_float(src[i]));
+    }
+    return out;
+}
+
+RepackedTensorHost repack_gguf_matrix_to_b60(
+    const uint8_t* raw_data, GGMLType type, int N, int K, const std::string& name) {
+
+    if (type == GGMLType::Q4_K && K % 256 == 0) {
+        return repack_q4_k_to_b60_vnni2_g32(reinterpret_cast<const BlockQ4K*>(raw_data), N, K, name);
+    }
+    if (type == GGMLType::Q6_K && K % 256 == 0) {
+        return repack_q6_k_to_b60_vnni2(reinterpret_cast<const BlockQ6K*>(raw_data), N, K, name);
+    }
+    if (type == GGMLType::Q8_0 && K % 32 == 0) {
+        return repack_q8_0_to_b60_vnni2(reinterpret_cast<const BlockQ8_0*>(raw_data), N, K, name);
+    }
+    if (type == GGMLType::Q5_K && K % 256 == 0) {
+        // Pack Q5_K -> W4_B60_VNNI2_G32 (0.625 B/w) so 40-layer Qwen4-35B-A3B fits inside 24 GB B60 VRAM
+        const int nb = K / 256;
+        const auto* src = reinterpret_cast<const BlockQ5K*>(raw_data);
+        std::vector<float> row_f32(K);
+        std::vector<BlockQ4K> q4_blocks(static_cast<size_t>(N) * nb);
+        for (int r = 0; r < N; ++r) {
+            dequantize_row_q5_k(src + static_cast<size_t>(r) * nb, row_f32.data(), K);
+            quantize_row_q4_k(row_f32.data(), q4_blocks.data() + static_cast<size_t>(r) * nb, K);
+        }
+        return repack_q4_k_to_b60_vnni2_g32(q4_blocks.data(), N, K, name);
+    }
+    if (type == GGMLType::IQ4_XS && K % 256 == 0) {
+        // Pack IQ4_XS (0.53 B/w) into compact W4_B60_VNNI2_G128 (0.53125 B/w) — preserves 24 GB B60 Stack A budget
+        return repack_gguf_matrix_to_b60_w4_g128(raw_data, type, N, K, name);
+    }
+    if (type == GGMLType::IQ4_NL && K % 256 == 0) {
+        // Re-pack LUT-based IQ4_NL into zero-shuffle W4_B60_VNNI2_G32 (eliminates Xe2 LUT stalls)
+        const int nb = K / 256;
+        std::vector<float> row_f32(K);
+        std::vector<BlockQ4K> q4_blocks(static_cast<size_t>(N) * nb);
+        for (int r = 0; r < N; ++r) {
+            dequantize_row_iq4_nl(reinterpret_cast<const BlockIQ4NL*>(raw_data) + static_cast<size_t>(r) * (K / 32), row_f32.data(), K);
+            quantize_row_q4_k(row_f32.data(), q4_blocks.data() + static_cast<size_t>(r) * nb, K);
+        }
+        return repack_q4_k_to_b60_vnni2_g32(q4_blocks.data(), N, K, name);
+    }
+
+    // F32, BF16, or F16 -> dense F16 [N, K]
+    RepackedTensorHost out;
+    out.name       = name;
+    out.format     = QuantFormat::F16;
+    out.N          = N;
+    out.K          = K;
+    out.orig_N     = N;
+    out.orig_K     = K;
+    out.group_size = 1;
+    out.data.resize(static_cast<size_t>(N) * K * sizeof(half_t));
+    auto* dst = reinterpret_cast<half_t*>(out.data.data());
+
+    if (type == GGMLType::F16) {
+        std::memcpy(dst, raw_data, out.data.size());
+    } else if (type == GGMLType::F32) {
+        const auto* src = reinterpret_cast<const float*>(raw_data);
+        for (size_t i = 0; i < static_cast<size_t>(N) * K; ++i) dst[i] = half_t::from_float(src[i]);
+    } else if (type == GGMLType::BF16) {
+        const auto* src = reinterpret_cast<const uint16_t*>(raw_data);
+        for (size_t i = 0; i < static_cast<size_t>(N) * K; ++i) dst[i] = half_t::from_float(bf16_to_float(src[i]));
+    }
+    return out;
+}
+
+RepackedTensorHost repack_gguf_swiglu_to_b60(
+    const uint8_t* gate_raw, GGMLType gate_type,
+    const uint8_t* up_raw,   GGMLType up_type,
+    int N_ff, int K, const std::string& name) {
+
+    if (gate_type == GGMLType::Q4_K && up_type == GGMLType::Q4_K && K % 256 == 0) {
+        return repack_q4_k_swiglu_b60_vnni2_g32(
+            reinterpret_cast<const BlockQ4K*>(gate_raw),
+            reinterpret_cast<const BlockQ4K*>(up_raw),
+            N_ff, K, name);
+    }
+    if (gate_type == GGMLType::IQ4_XS && up_type == GGMLType::IQ4_XS && K % 256 == 0) {
+        return repack_gguf_swiglu_to_b60_w4_g128(gate_raw, gate_type, up_raw, up_type, N_ff, K, name);
+    }
+
+    // Convert arbitrary pair (e.g. IQ4_XS or Q8_0) -> BlockQ4K -> interleaved W4_B60_SWIGLU_VNNI2_G32
+    const int nb = K / 256;
+    std::vector<BlockQ4K> bg(static_cast<size_t>(N_ff) * nb);
+    std::vector<BlockQ4K> bu(static_cast<size_t>(N_ff) * nb);
+    std::vector<float> row_f32(K);
+
+    auto to_q4k = [&](const uint8_t* raw, GGMLType t, std::vector<BlockQ4K>& dst) {
+        if (t == GGMLType::Q4_K) {
+            std::memcpy(dst.data(), raw, dst.size() * sizeof(BlockQ4K));
+            return;
+        }
+        for (int r = 0; r < N_ff; ++r) {
+            if (t == GGMLType::IQ4_XS) {
+                dequantize_row_iq4_xs(reinterpret_cast<const BlockIQ4XS*>(raw) + static_cast<size_t>(r) * nb, row_f32.data(), K);
+            } else if (t == GGMLType::Q8_0) {
+                dequantize_row_q8_0(reinterpret_cast<const BlockQ8_0*>(raw) + static_cast<size_t>(r) * (K / 32), row_f32.data(), K);
+            } else if (t == GGMLType::Q6_K) {
+                dequantize_row_q6_k(reinterpret_cast<const BlockQ6K*>(raw) + static_cast<size_t>(r) * nb, row_f32.data(), K);
+            } else if (t == GGMLType::Q5_K) {
+                dequantize_row_q5_k(reinterpret_cast<const BlockQ5K*>(raw) + static_cast<size_t>(r) * nb, row_f32.data(), K);
+            } else if (t == GGMLType::F16) {
+                const auto* h = reinterpret_cast<const half_t*>(raw) + static_cast<size_t>(r) * K;
+                for (int k = 0; k < K; ++k) row_f32[k] = h[k].to_float();
+            } else if (t == GGMLType::BF16) {
+                const auto* bf = reinterpret_cast<const uint16_t*>(raw) + static_cast<size_t>(r) * K;
+                for (int k = 0; k < K; ++k) row_f32[k] = bf16_to_float(bf[k]);
+            } else {
+                std::memcpy(row_f32.data(), reinterpret_cast<const float*>(raw) + static_cast<size_t>(r) * K, K * sizeof(float));
+            }
+            quantize_row_q4_k(row_f32.data(), dst.data() + static_cast<size_t>(r) * nb, K);
+        }
+    };
+
+    to_q4k(gate_raw, gate_type, bg);
+    to_q4k(up_raw,   up_type,   bu);
+    return repack_q4_k_swiglu_b60_vnni2_g32(bg.data(), bu.data(), N_ff, K, name);
+}
+
+static void dequantize_gguf_row_to_f32(
+    const uint8_t* raw, GGMLType t, int row, int K, float* out) {
+    const int nb256 = K / 256;
+    if (t == GGMLType::IQ4_XS) {
+        dequantize_row_iq4_xs(reinterpret_cast<const BlockIQ4XS*>(raw) + static_cast<size_t>(row) * nb256, out, K);
+    } else if (t == GGMLType::IQ4_NL) {
+        dequantize_row_iq4_nl(reinterpret_cast<const BlockIQ4NL*>(raw) + static_cast<size_t>(row) * (K / 32), out, K);
+    } else if (t == GGMLType::Q4_K) {
+        dequantize_row_q4_k(reinterpret_cast<const BlockQ4K*>(raw) + static_cast<size_t>(row) * nb256, out, K);
+    } else if (t == GGMLType::Q5_K) {
+        dequantize_row_q5_k(reinterpret_cast<const BlockQ5K*>(raw) + static_cast<size_t>(row) * nb256, out, K);
+    } else if (t == GGMLType::Q6_K) {
+        dequantize_row_q6_k(reinterpret_cast<const BlockQ6K*>(raw) + static_cast<size_t>(row) * nb256, out, K);
+    } else if (t == GGMLType::Q8_0) {
+        dequantize_row_q8_0(reinterpret_cast<const BlockQ8_0*>(raw) + static_cast<size_t>(row) * (K / 32), out, K);
+    } else if (t == GGMLType::F16) {
+        const auto* h = reinterpret_cast<const half_t*>(raw) + static_cast<size_t>(row) * K;
+        for (int k = 0; k < K; ++k) out[k] = h[k].to_float();
+    } else if (t == GGMLType::BF16) {
+        const auto* bf = reinterpret_cast<const uint16_t*>(raw) + static_cast<size_t>(row) * K;
+        for (int k = 0; k < K; ++k) out[k] = bf16_to_float(bf[k]);
+    } else {
+        std::memcpy(out, reinterpret_cast<const float*>(raw) + static_cast<size_t>(row) * K, static_cast<size_t>(K) * sizeof(float));
+    }
+}
+
+static void quantize_gguf_matrix_to_w4_g128_arrays(
+    const uint8_t* raw, GGMLType type, int N, int K,
+    std::vector<uint8_t>& w_int4, std::vector<half_t>& scales, std::vector<half_t>& zps) {
+    const int n_groups = K / 128;
+    w_int4.resize(static_cast<size_t>(N) * K);
+    scales.resize(static_cast<size_t>(N) * n_groups);
+    zps.resize(static_cast<size_t>(N) * n_groups);
+    std::vector<float> row_f32(K);
+
+    for (int r = 0; r < N; ++r) {
+        dequantize_gguf_row_to_f32(raw, type, r, K, row_f32.data());
+        for (int g = 0; g < n_groups; ++g) {
+            const float* grp = row_f32.data() + g * 128;
+            float mn = grp[0], mx = grp[0];
+            for (int i = 1; i < 128; ++i) {
+                if (grp[i] < mn) mn = grp[i];
+                if (grp[i] > mx) mx = grp[i];
+            }
+            float sc = (mx - mn) / 15.0f;
+            float inv_sc = (sc > 1e-12f) ? (1.0f / sc) : 0.0f;
+            float zp = (sc > 1e-12f) ? (-mn * inv_sc) : 0.0f;
+            scales[static_cast<size_t>(r) * n_groups + g] = half_t::from_float(sc);
+            zps   [static_cast<size_t>(r) * n_groups + g] = half_t::from_float(zp);
+            uint8_t* dst = w_int4.data() + static_cast<size_t>(r) * K + g * 128;
+            for (int i = 0; i < 128; ++i) {
+                int q = static_cast<int>(std::lround((grp[i] - mn) * inv_sc));
+                if (q < 0) q = 0;
+                if (q > 15) q = 15;
+                dst[i] = static_cast<uint8_t>(q);
+            }
+        }
+    }
+}
+
+RepackedTensorHost repack_gguf_matrix_to_b60_w4_g128(
+    const uint8_t* raw_data, GGMLType type, int N, int K, const std::string& name) {
+    std::vector<uint8_t> w_int4;
+    std::vector<half_t> scales, zps;
+    quantize_gguf_matrix_to_w4_g128_arrays(raw_data, type, N, K, w_int4, scales, zps);
+    return repack_w4_g128_to_b60_vnni2(w_int4.data(), scales.data(), zps.data(), N, K, name);
+}
+
+RepackedTensorHost repack_gguf_swiglu_to_b60_w4_g128(
+    const uint8_t* gate_raw, GGMLType gate_type,
+    const uint8_t* up_raw,   GGMLType up_type,
+    int N_ff, int K, const std::string& name) {
+    std::vector<uint8_t> wg, wu;
+    std::vector<half_t> sg, zg, su, zu;
+    quantize_gguf_matrix_to_w4_g128_arrays(gate_raw, gate_type, N_ff, K, wg, sg, zg);
+    quantize_gguf_matrix_to_w4_g128_arrays(up_raw,   up_type,   N_ff, K, wu, su, zu);
+    return repack_w4_g128_swiglu_b60_vnni2(wg.data(), sg.data(), zg.data(), wu.data(), su.data(), zu.data(), N_ff, K, name);
+}
+
+// ============================================================================
 // 6. .b60w4 Page-Aligned Binary Container (4 KB aligned blobs)
 // ============================================================================
 namespace {
@@ -530,6 +759,23 @@ struct B60W4Header {
     int32_t  num_experts;
     int32_t  num_experts_per_tok;
     int32_t  moe_intermediate_size;
+};
+
+struct B60W4ExtV2 {
+    int32_t  gdn_num_k_heads;
+    int32_t  gdn_num_v_heads;
+    int32_t  gdn_head_dim;
+    int32_t  gdn_conv_kernel;
+    int32_t  hc_count;
+    int32_t  hc_lowrank;
+    int32_t  ple_conv_kernel;
+    int32_t  ple_ngram_size;
+    int32_t  shared_expert_interm;
+    float    partial_rotary_factor;
+    uint32_t kv_quant;
+    uint32_t reserved;
+    uint64_t tokenizer_offset; // 4 KB aligned file offset (0 if absent)
+    uint64_t tokenizer_bytes;
 };
 
 struct B60W4TensorEntry {
@@ -562,7 +808,8 @@ bool save_b60w4_container(
     const std::string& path,
     const QwenModelConfig& cfg,
     const std::vector<RepackedTensorHost>& tensors,
-    std::string& err_out) {
+    std::string& err_out,
+    const std::vector<uint8_t>* tokenizer_blob) {
 
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
     if (!ofs) {
@@ -593,7 +840,24 @@ bool save_b60w4_container(
     hdr.num_experts_per_tok   = cfg.num_experts_per_tok;
     hdr.moe_intermediate_size = cfg.moe_intermediate_size;
 
+    B60W4ExtV2 ext{};
+    ext.gdn_num_k_heads                 = cfg.gdn_num_k_heads;
+    ext.gdn_num_v_heads                 = cfg.gdn_num_v_heads;
+    ext.gdn_head_dim                    = cfg.gdn_head_dim;
+    ext.gdn_conv_kernel                 = cfg.gdn_conv_kernel;
+    ext.hc_count                        = cfg.hc_count;
+    ext.hc_lowrank                      = cfg.hc_lowrank;
+    ext.ple_conv_kernel                 = cfg.ple_conv_kernel;
+    ext.ple_ngram_size                  = cfg.ple_ngram_size;
+    ext.shared_expert_interm            = cfg.shared_expert_interm;
+    ext.partial_rotary_factor           = cfg.partial_rotary_factor;
+    ext.kv_quant                        = static_cast<uint32_t>(cfg.kv_quant);
+    ext.tokenizer_offset                = 0;
+    ext.tokenizer_bytes                 = tokenizer_blob ? static_cast<uint64_t>(tokenizer_blob->size()) : 0;
+
     ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    auto ext_pos = ofs.tellp();
+    ofs.write(reinterpret_cast<const char*>(&ext), sizeof(ext));
 
     // Reserve directory space, write names, then backfill exact 4KB-aligned offsets
     std::vector<B60W4TensorEntry> entries(tensors.size());
@@ -626,7 +890,15 @@ bool save_b60w4_container(
         if (!t.szps.empty())    ofs.write(reinterpret_cast<const char*>(t.szps.data()),    static_cast<std::streamsize>(t.szps.size() * sizeof(half_t)));
     }
 
-    // Rewrite directory with exact blob offsets
+    if (tokenizer_blob && !tokenizer_blob->empty()) {
+        write_pad_4k(ofs);
+        ext.tokenizer_offset = static_cast<uint64_t>(ofs.tellp());
+        ofs.write(reinterpret_cast<const char*>(tokenizer_blob->data()), static_cast<std::streamsize>(tokenizer_blob->size()));
+    }
+
+    // Rewrite v2 extension + directory with exact 4 KB-aligned offsets
+    ofs.seekp(ext_pos);
+    ofs.write(reinterpret_cast<const char*>(&ext), sizeof(ext));
     ofs.seekp(dir_pos);
     for (size_t i = 0; i < tensors.size(); ++i) {
         ofs.write(reinterpret_cast<const char*>(&entries[i]), sizeof(B60W4TensorEntry));
@@ -640,7 +912,8 @@ bool load_b60w4_container(
     const std::string& path,
     QwenModelConfig& cfg_out,
     std::vector<RepackedTensorHost>& tensors_out,
-    std::string& err_out) {
+    std::string& err_out,
+    std::vector<uint8_t>* tokenizer_blob_out) {
 
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) {
@@ -650,7 +923,7 @@ bool load_b60w4_container(
 
     B60W4Header hdr{};
     ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-    if (!ifs || hdr.magic != B60W4_MAGIC || hdr.version != B60W4_VERSION) {
+    if (!ifs || hdr.magic != B60W4_MAGIC || (hdr.version != 1 && hdr.version != B60W4_VERSION)) {
         err_out = "Invalid .b60w4 magic or version";
         return false;
     }
@@ -673,6 +946,23 @@ bool load_b60w4_container(
     cfg_out.num_experts           = hdr.num_experts;
     cfg_out.num_experts_per_tok   = hdr.num_experts_per_tok;
     cfg_out.moe_intermediate_size = hdr.moe_intermediate_size;
+
+    B60W4ExtV2 ext{};
+    if (hdr.version >= 2) {
+        ifs.read(reinterpret_cast<char*>(&ext), sizeof(ext));
+        cfg_out.gdn_num_k_heads                 = ext.gdn_num_k_heads;
+        cfg_out.gdn_num_v_heads                 = ext.gdn_num_v_heads;
+        cfg_out.gdn_head_dim                    = ext.gdn_head_dim;
+        cfg_out.gdn_conv_kernel                 = ext.gdn_conv_kernel;
+        cfg_out.hc_count                        = ext.hc_count;
+        cfg_out.hc_lowrank                      = ext.hc_lowrank;
+        cfg_out.ple_conv_kernel                 = ext.ple_conv_kernel;
+        cfg_out.ple_ngram_size                  = ext.ple_ngram_size;
+        cfg_out.shared_expert_interm            = ext.shared_expert_interm;
+        cfg_out.has_shared_expert               = (ext.shared_expert_interm > 0);
+        cfg_out.partial_rotary_factor           = ext.partial_rotary_factor;
+        cfg_out.kv_quant                        = static_cast<KVQuantMode>(ext.kv_quant);
+    }
 
     std::vector<B60W4TensorEntry> entries(hdr.num_tensors);
     tensors_out.clear();
@@ -711,6 +1001,15 @@ bool load_b60w4_container(
         }
     }
 
+    if (tokenizer_blob_out) {
+        tokenizer_blob_out->clear();
+        if (hdr.version >= 2 && ext.tokenizer_offset > 0 && ext.tokenizer_bytes > 0) {
+            ifs.seekg(static_cast<std::streamoff>(ext.tokenizer_offset));
+            tokenizer_blob_out->resize(ext.tokenizer_bytes);
+            ifs.read(reinterpret_cast<char*>(tokenizer_blob_out->data()), static_cast<std::streamsize>(ext.tokenizer_bytes));
+        }
+    }
+
     return ifs.good();
 }
 
@@ -730,48 +1029,66 @@ bool convert_gguf_to_b60w4(
     std::unordered_map<std::string, bool> consumed;
 
     for (int l = 0; l < cfg.num_layers; ++l) {
-        std::string g_name = "blk." + std::to_string(l) + ".ffn_gate.weight";
-        std::string u_name = "blk." + std::to_string(l) + ".ffn_up.weight";
-        const auto* gt = gguf.find_tensor(g_name);
-        const auto* ut = gguf.find_tensor(u_name);
-        if (gt && ut && gt->type == GGMLType::Q4_K && ut->type == GGMLType::Q4_K &&
-            gt->dims.size() == 2 && ut->dims.size() == 2 &&
-            gt->dims[0] == ut->dims[0] && gt->dims[1] == ut->dims[1]) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const auto* gt = gguf.find_tensor(p + "ffn_gate.weight");
+        const auto* ut = gguf.find_tensor(p + "ffn_up.weight");
+        if (gt && ut && gt->dims.size() == 2 && ut->dims.size() == 2 &&
+            gt->dims[0] == ut->dims[0] && gt->dims[1] == ut->dims[1] && (gt->dims[0] % 256 == 0)) {
             int K = static_cast<int>(gt->dims[0]);
             int N = static_cast<int>(gt->dims[1]);
-            out_tensors.push_back(repack_q4_k_swiglu_b60_vnni2_g32(
-                reinterpret_cast<const BlockQ4K*>(gguf.tensor_data(*gt)),
-                reinterpret_cast<const BlockQ4K*>(gguf.tensor_data(*ut)),
-                N, K, "blk." + std::to_string(l) + ".ffn_gate_up.b60"));
-            consumed[g_name] = true;
-            consumed[u_name] = true;
+            out_tensors.push_back(repack_gguf_swiglu_to_b60(
+                gguf.tensor_data(*gt), gt->type,
+                gguf.tensor_data(*ut), ut->type,
+                N, K, p + "ffn_gate_up.b60"));
+            consumed[p + "ffn_gate.weight"] = true;
+            consumed[p + "ffn_up.weight"]   = true;
+        }
+
+        // Repack 3D stacked MoE experts (gate+up fused SwiGLU + down) for zero-repack v2 cold-start
+        const auto* ge = gguf.find_tensor(p + "ffn_gate_exps.weight");
+        const auto* ue = gguf.find_tensor(p + "ffn_up_exps.weight");
+        const auto* de = gguf.find_tensor(p + "ffn_down_exps.weight");
+        if (ge && ue && de && ge->dims.size() == 3 && ue->dims.size() == 3 && de->dims.size() == 3) {
+            const int K_gu = static_cast<int>(ge->dims[0]);
+            const int N_gu = static_cast<int>(ge->dims[1]);
+            const int E    = static_cast<int>(ge->dims[2]);
+            const int K_dn = static_cast<int>(de->dims[0]);
+            const int N_dn = static_cast<int>(de->dims[1]);
+            const size_t sg = ggml_matrix_slice_bytes(ge->type, N_gu, K_gu);
+            const size_t su = ggml_matrix_slice_bytes(ue->type, N_gu, K_gu);
+            const size_t sd = ggml_matrix_slice_bytes(de->type, N_dn, K_dn);
+            const uint8_t* bg = gguf.tensor_data(*ge);
+            const uint8_t* bu = gguf.tensor_data(*ue);
+            const uint8_t* bd = gguf.tensor_data(*de);
+            for (int e = 0; e < E; ++e) {
+                out_tensors.push_back(repack_gguf_swiglu_to_b60(
+                    bg + static_cast<size_t>(e) * sg, ge->type,
+                    bu + static_cast<size_t>(e) * su, ue->type,
+                    N_gu, K_gu, p + "ffn_gate_up_exp." + std::to_string(e) + ".b60"));
+                out_tensors.push_back(repack_gguf_matrix_to_b60(
+                    bd + static_cast<size_t>(e) * sd, de->type,
+                    N_dn, K_dn, p + "ffn_down_exp." + std::to_string(e) + ".b60"));
+            }
+            consumed[p + "ffn_gate_exps.weight"] = true;
+            consumed[p + "ffn_up_exps.weight"]   = true;
+            consumed[p + "ffn_down_exps.weight"] = true;
         }
     }
 
     for (const auto& t : gguf.tensors) {
         if (consumed.count(t.name)) continue;
         const uint8_t* ptr = gguf.tensor_data(t);
-        if (t.dims.size() == 2) {
+        if (t.dims.size() == 2 && (t.dims[0] % 32 == 0)) {
             int K = static_cast<int>(t.dims[0]);
             int N = static_cast<int>(t.dims[1]);
-            if (t.type == GGMLType::Q4_K && K % 256 == 0) {
-                out_tensors.push_back(repack_q4_k_to_b60_vnni2_g32(
-                    reinterpret_cast<const BlockQ4K*>(ptr), N, K, t.name));
-                continue;
-            }
-            if (t.type == GGMLType::Q6_K && K % 256 == 0) {
-                out_tensors.push_back(repack_q6_k_to_b60_vnni2(
-                    reinterpret_cast<const BlockQ6K*>(ptr), N, K, t.name));
-                continue;
-            }
-            if (t.type == GGMLType::Q8_0 && K % 32 == 0) {
-                out_tensors.push_back(repack_q8_0_to_b60_vnni2(
-                    reinterpret_cast<const BlockQ8_0*>(ptr), N, K, t.name));
+            if (t.type == GGMLType::Q4_K || t.type == GGMLType::Q5_K || t.type == GGMLType::Q6_K ||
+                t.type == GGMLType::Q8_0 || t.type == GGMLType::IQ4_XS || t.type == GGMLType::IQ4_NL) {
+                out_tensors.push_back(repack_gguf_matrix_to_b60(ptr, t.type, N, K, t.name));
                 continue;
             }
         }
 
-        // Preserve 1D norms/biases or F16/F32 tensors directly
+        // Preserve 1D norms/biases, GDN/HC/PLE 1D/conv tensors, and F16/F32 tensors directly
         RepackedTensorHost raw;
         raw.name       = t.name;
         raw.format     = (t.type == GGMLType::F16) ? QuantFormat::F16 : QuantFormat::F32;
@@ -784,7 +1101,30 @@ bool convert_gguf_to_b60w4(
         out_tensors.push_back(std::move(raw));
     }
 
-    return save_b60w4_container(out_b60w4_path, cfg, out_tensors, err_out);
+    // Serialize GGUF BPE tokenizer metadata into v2 tokenizer_blob
+    std::vector<uint8_t> tok_blob;
+    auto append_u32 = [&](uint32_t v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&v);
+        tok_blob.insert(tok_blob.end(), p, p + 4);
+    };
+    auto append_str = [&](const std::string& s) {
+        append_u32(static_cast<uint32_t>(s.size()));
+        tok_blob.insert(tok_blob.end(), s.begin(), s.end());
+    };
+    auto it_toks   = gguf.kv_string_arrays.find("tokenizer.ggml.tokens");
+    auto it_merges = gguf.kv_string_arrays.find("tokenizer.ggml.merges");
+    if (it_toks != gguf.kv_string_arrays.end() && !it_toks->second.empty()) {
+        append_u32(static_cast<uint32_t>(it_toks->second.size()));
+        for (const auto& s : it_toks->second) append_str(s);
+        if (it_merges != gguf.kv_string_arrays.end()) {
+            append_u32(static_cast<uint32_t>(it_merges->second.size()));
+            for (const auto& s : it_merges->second) append_str(s);
+        } else {
+            append_u32(0);
+        }
+    }
+
+    return save_b60w4_container(out_b60w4_path, cfg, out_tensors, err_out, tok_blob.empty() ? nullptr : &tok_blob);
 }
 
 } // namespace carbide

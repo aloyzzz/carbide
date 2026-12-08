@@ -457,8 +457,10 @@ void fused_qknorm_rope_kv_write(
     int kv_layer_idx,
     int start_pos,
     int M,
-    const QwenModelConfig& cfg) {
+    const QwenModelConfig& cfg,
+    const int32_t* dev_start_pos) {
 
+    const int base_pos = dev_start_pos ? *dev_start_pos : start_pos;
     const int H_q   = cfg.num_q_heads;
     const int H_kv  = cfg.num_kv_heads;
     const int D     = cfg.head_dim;
@@ -500,7 +502,7 @@ void fused_qknorm_rope_kv_write(
     };
 
     for (int m = 0; m < M; ++m) {
-        int pos = start_pos + m;
+        int pos = base_pos + m;
         half_t* row = QKV + static_cast<size_t>(m) * stride;
         half_t* Q   = row;
         half_t* K   = row + q_dim;
@@ -526,12 +528,16 @@ void gqa_attention_forward(
     int start_pos,
     int M,
     half_t* O_out,
-    const QwenModelConfig& cfg) {
+    const QwenModelConfig& cfg,
+    int q_row_stride,
+    const int32_t* dev_start_pos) {
 
+    const int base_pos = dev_start_pos ? *dev_start_pos : start_pos;
     const int H_q     = cfg.num_q_heads;
     const int H_kv    = cfg.num_kv_heads;
     const int D       = cfg.head_dim;
     const int g_ratio = cfg.gqa_ratio();
+    const int stride  = (q_row_stride > 0) ? q_row_stride : (H_q * D);
     const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(D));
 
     std::vector<float> k_buf(D);
@@ -539,9 +545,9 @@ void gqa_attention_forward(
 
     // Group-shared KV streaming: mirrors B60 GQA FlashDecoding
     for (int m = 0; m < M; ++m) {
-        const int cur_pos = start_pos + m;
+        const int cur_pos = base_pos + m;
         const int total_kv = cur_pos + 1;
-        const half_t* q_row = Q + static_cast<size_t>(m) * H_q * D;
+        const half_t* q_row = Q + static_cast<size_t>(m) * stride;
         half_t*       o_row = O_out + static_cast<size_t>(m) * H_q * D;
 
         for (int h_kv = 0; h_kv < H_kv; ++h_kv) {
@@ -595,8 +601,13 @@ void moe_router_topk(
     const half_t* Router_logits,
     int32_t* topk_ids,
     float*   topk_weights,
-    int M, int num_experts, int k_top, bool norm_topk_prob) {
+    int M, int num_experts, int k_top, bool norm_topk_prob,
+    const half_t* x_norm,
+    const half_t* shared_gate_inp,
+    int H) {
 
+    const bool has_sh_gate = (x_norm != nullptr && shared_gate_inp != nullptr && H > 0);
+    const int w_stride = has_sh_gate ? (k_top + 1) : k_top;
     std::vector<float> probs(num_experts);
     std::vector<int32_t> indices(num_experts);
 
@@ -619,14 +630,271 @@ void moe_router_topk(
 
         float top_sum = 0.0f;
         for (int k = 0; k < k_top; ++k) {
-            topk_ids[m * k_top + k]     = indices[k];
-            topk_weights[m * k_top + k] = probs[indices[k]];
+            topk_ids[m * k_top + k]        = indices[k];
+            topk_weights[m * w_stride + k] = probs[indices[k]];
             top_sum += probs[indices[k]];
         }
         if (norm_topk_prob && top_sum > 0.0f) {
             float inv_top = 1.0f / top_sum;
-            for (int k = 0; k < k_top; ++k) topk_weights[m * k_top + k] *= inv_top;
+            for (int k = 0; k < k_top; ++k) topk_weights[m * w_stride + k] *= inv_top;
         }
+        if (has_sh_gate) {
+            const half_t* xm = x_norm + static_cast<size_t>(m) * H;
+            float dot = 0.0f;
+            for (int d = 0; d < H; ++d) dot += xm[d].to_float() * shared_gate_inp[d].to_float();
+            topk_weights[m * w_stride + k_top] = 1.0f / (1.0f + std::exp(-dot));
+        }
+    }
+}
+
+void moe_grouped_decode_forward(
+    ExecContext& ctx,
+    const half_t* X_norm,
+    const MoELayerDeviceTable& table,
+    const int32_t* topk_ids,
+    const float*   topk_weights,
+    half_t*        Y_mid_scratch,
+    half_t*        X_res_inout,
+    int num_experts,
+    int top_k,
+    int H,
+    int N_ff,
+    bool add_residual) {
+
+    const int num_active = top_k + (table.shared_bundled ? 1 : 0);
+
+    // 1. Grouped Gate+Up+SwiGLU for all active slots
+    for (int slot = 0; slot < num_active; ++slot) {
+        int expert_id = (slot < top_k) ? topk_ids[slot] : num_experts;
+        PackedWeightMatrix gu;
+        gu.format     = table.gu_format;
+        gu.N          = N_ff;
+        gu.K          = H;
+        gu.orig_N     = N_ff;
+        gu.orig_K     = H;
+        gu.group_size = table.group_size;
+        gu.data       = table.gu_data[expert_id];
+        gu.scales     = table.gu_scales[expert_id];
+        gu.szps       = table.gu_szps[expert_id];
+        fused_swiglu_forward(ctx, X_norm, gu, Y_mid_scratch + static_cast<size_t>(slot) * N_ff, 1);
+    }
+
+    // 2. Grouped Down-Proj + Weighted Sum + Residual Add
+    std::vector<float> acc_h(H, 0.0f);
+    std::vector<half_t> tmp_out(H);
+    for (int slot = 0; slot < num_active; ++slot) {
+        const bool is_shared = (slot >= top_k);
+        int expert_id = is_shared ? num_experts : topk_ids[slot];
+        float route_w = is_shared ? (table.shared_gated ? topk_weights[top_k] : 1.0f) : topk_weights[slot];
+
+        PackedWeightMatrix dn;
+        dn.format     = table.down_format;
+        dn.N          = H;
+        dn.K          = N_ff;
+        dn.orig_N     = H;
+        dn.orig_K     = N_ff;
+        dn.group_size = (table.down_format == QuantFormat::Q6_K_B60_VNNI2) ? 16 : table.group_size;
+        dn.data       = table.dn_data[expert_id];
+        dn.data_hi    = table.dn_hi ? table.dn_hi[expert_id] : nullptr;
+        dn.scales     = table.dn_scales[expert_id];
+        dn.szps       = table.dn_szps ? table.dn_szps[expert_id] : nullptr;
+
+        linear_forward(ctx, Y_mid_scratch + static_cast<size_t>(slot) * N_ff, dn, nullptr, tmp_out.data(), 1);
+        for (int i = 0; i < H; ++i) {
+            acc_h[i] += route_w * tmp_out[i].to_float();
+        }
+    }
+
+    for (int i = 0; i < H; ++i) {
+        float base = add_residual ? X_res_inout[i].to_float() : 0.0f;
+        X_res_inout[i] = half_t::from_float(base + acc_h[i]);
+    }
+}
+
+void moe_grouped_batched_forward(
+    ExecContext& ctx,
+    const half_t* X_norm,
+    const MoELayerDeviceTable& table,
+    const int32_t* topk_ids,
+    const float*   topk_weights,
+    const MoEBatchedScratch& scratch,
+    half_t*        X_res_inout,
+    int M,
+    int num_experts,
+    int top_k,
+    int H,
+    int N_ff,
+    bool add_residual) {
+
+    const int total_pairs = M * top_k;
+    const int w_stride = table.shared_gated ? (top_k + 1) : top_k;
+
+    // 1. Histogram + prefix sum + active expert compaction + pair bucketing
+    std::vector<int32_t> local_counts(num_experts, 0);
+    std::vector<int32_t> local_offsets(num_experts + 1, 0);
+    std::vector<int32_t> local_active;
+    std::vector<int32_t> local_pairs(total_pairs, 0);
+
+    int32_t* counts  = scratch.expert_counts  ? scratch.expert_counts  : local_counts.data();
+    int32_t* offsets = scratch.expert_offsets ? scratch.expert_offsets : local_offsets.data();
+    int32_t* pairs   = scratch.sorted_pair_idx ? scratch.sorted_pair_idx : local_pairs.data();
+
+    for (int e = 0; e < num_experts; ++e) counts[e] = 0;
+    for (int p = 0; p < total_pairs; ++p) {
+        int e = topk_ids[p];
+        if (e >= 0 && e < num_experts) counts[e]++;
+    }
+    int32_t run = 0;
+    int32_t e_act = 0;
+    for (int e = 0; e < num_experts; ++e) {
+        offsets[e] = run;
+        run += counts[e];
+        if (counts[e] > 0) {
+            if (scratch.active_experts) scratch.active_experts[e_act] = e;
+            else local_active.push_back(e);
+            ++e_act;
+        }
+    }
+    offsets[num_experts] = run;
+    if (scratch.num_active_experts) scratch.num_active_experts[0] = e_act;
+    const int32_t* active = scratch.active_experts ? scratch.active_experts : local_active.data();
+
+    std::vector<int32_t> cursor(offsets, offsets + num_experts);
+    for (int p = 0; p < total_pairs; ++p) {
+        int e = topk_ids[p];
+        if (e >= 0 && e < num_experts) {
+            pairs[cursor[e]++] = p;
+        }
+    }
+
+    const int total_slots = total_pairs + (table.shared_bundled ? M : 0);
+    std::vector<half_t> local_inter;
+    std::vector<half_t> local_pout;
+    half_t* inter_buf = scratch.inter_buf;
+    half_t* pair_out  = scratch.pair_out;
+    if (!inter_buf) {
+        local_inter.resize(static_cast<size_t>(total_slots) * N_ff);
+        inter_buf = local_inter.data();
+    }
+    if (!pair_out) {
+        local_pout.resize(static_cast<size_t>(total_slots) * H);
+        pair_out = local_pout.data();
+    }
+
+    // 2. Expert-grouped SwiGLU + Down projection
+    std::vector<half_t> x_gather;
+    std::vector<half_t> dn_tmp;
+    for (int ai = 0; ai < e_act; ++ai) {
+        const int e = active[ai];
+        const int start = offsets[e];
+        const int cnt = counts[e];
+        if (cnt <= 0) continue;
+
+        x_gather.resize(static_cast<size_t>(cnt) * H);
+        for (int i = 0; i < cnt; ++i) {
+            int tok = pairs[start + i] / top_k;
+            std::memcpy(x_gather.data() + static_cast<size_t>(i) * H,
+                        X_norm + static_cast<size_t>(tok) * H,
+                        static_cast<size_t>(H) * sizeof(half_t));
+        }
+
+        PackedWeightMatrix gu;
+        gu.format     = table.gu_format;
+        gu.N          = N_ff;
+        gu.K          = H;
+        gu.orig_N     = N_ff;
+        gu.orig_K     = H;
+        gu.group_size = table.group_size;
+        gu.data       = table.gu_data[e];
+        gu.scales     = table.gu_scales[e];
+        gu.szps       = table.gu_szps[e];
+        fused_swiglu_forward(ctx, x_gather.data(), gu, inter_buf + static_cast<size_t>(start) * N_ff, cnt);
+
+        PackedWeightMatrix dn;
+        dn.format     = table.down_format;
+        dn.N          = H;
+        dn.K          = N_ff;
+        dn.orig_N     = H;
+        dn.orig_K     = N_ff;
+        dn.group_size = (table.down_format == QuantFormat::Q6_K_B60_VNNI2) ? 16 : table.group_size;
+        dn.data       = table.dn_data[e];
+        dn.data_hi    = table.dn_hi ? table.dn_hi[e] : nullptr;
+        dn.scales     = table.dn_scales[e];
+        dn.szps       = table.dn_szps ? table.dn_szps[e] : nullptr;
+
+        dn_tmp.resize(static_cast<size_t>(cnt) * H);
+        linear_forward(ctx, inter_buf + static_cast<size_t>(start) * N_ff, dn, nullptr, dn_tmp.data(), cnt);
+
+        for (int i = 0; i < cnt; ++i) {
+            int pair_idx = pairs[start + i];
+            std::memcpy(pair_out + static_cast<size_t>(pair_idx) * H,
+                        dn_tmp.data() + static_cast<size_t>(i) * H,
+                        static_cast<size_t>(H) * sizeof(half_t));
+        }
+    }
+
+    // Virtual shared expert e = num_experts
+    if (table.shared_bundled) {
+        const int e = num_experts;
+        PackedWeightMatrix gu;
+        gu.format     = table.gu_format;
+        gu.N          = N_ff;
+        gu.K          = H;
+        gu.orig_N     = N_ff;
+        gu.orig_K     = H;
+        gu.group_size = table.group_size;
+        gu.data       = table.gu_data[e];
+        gu.scales     = table.gu_scales[e];
+        gu.szps       = table.gu_szps[e];
+        half_t* sh_inter = inter_buf + static_cast<size_t>(total_pairs) * N_ff;
+        fused_swiglu_forward(ctx, X_norm, gu, sh_inter, M);
+
+        PackedWeightMatrix dn;
+        dn.format     = table.down_format;
+        dn.N          = H;
+        dn.K          = N_ff;
+        dn.orig_N     = H;
+        dn.orig_K     = N_ff;
+        dn.group_size = (table.down_format == QuantFormat::Q6_K_B60_VNNI2) ? 16 : table.group_size;
+        dn.data       = table.dn_data[e];
+        dn.data_hi    = table.dn_hi ? table.dn_hi[e] : nullptr;
+        dn.scales     = table.dn_scales[e];
+        dn.szps       = table.dn_szps ? table.dn_szps[e] : nullptr;
+
+        linear_forward(ctx, sh_inter, dn, nullptr, pair_out + static_cast<size_t>(total_pairs) * H, M);
+    }
+
+    // 3. Coalesced weighted K-way reduction + optional residual add (FP32 accumulation, matches M=1 exactly)
+    for (int m = 0; m < M; ++m) {
+        half_t* res_m = X_res_inout + static_cast<size_t>(m) * H;
+        for (int h = 0; h < H; ++h) {
+            float acc = 0.0f;
+            for (int k = 0; k < top_k; ++k) {
+                float rw = topk_weights[m * w_stride + k];
+                acc += rw * pair_out[static_cast<size_t>(m * top_k + k) * H + h].to_float();
+            }
+            if (table.shared_bundled) {
+                float rw = table.shared_gated ? topk_weights[m * w_stride + top_k] : 1.0f;
+                acc += rw * pair_out[static_cast<size_t>(total_pairs + m) * H + h].to_float();
+            }
+            float base = add_residual ? res_m[h].to_float() : 0.0f;
+            res_m[h] = half_t::from_float(base + acc);
+        }
+    }
+}
+
+void pack_qkv_rows(
+    ExecContext& /*ctx*/,
+    const half_t* Q_in, const half_t* K_in, const half_t* V_in,
+    half_t* QKV_out,
+    int M, int q_dim, int kv_dim) {
+
+    const int qkv_d = q_dim + 2 * kv_dim;
+    for (int m = 0; m < M; ++m) {
+        half_t* dst = QKV_out + static_cast<size_t>(m) * qkv_d;
+        std::memcpy(dst,                  Q_in + static_cast<size_t>(m) * q_dim,  q_dim  * sizeof(half_t));
+        std::memcpy(dst + q_dim,          K_in + static_cast<size_t>(m) * kv_dim, kv_dim * sizeof(half_t));
+        std::memcpy(dst + q_dim + kv_dim, V_in + static_cast<size_t>(m) * kv_dim, kv_dim * sizeof(half_t));
     }
 }
 
@@ -682,18 +950,54 @@ void qwen4_gdn_decode_step(
 
         for (int r = 0; r < head_dim; ++r) {
             float* s_row = S_head + r * head_dim;
+            // Decay-first standard GDN: S_decayed = alpha * S_{t-1}
             float sk = 0.0f;
-            for (int c = 0; c < head_dim; ++c) sk += s_row[c] * kv[c].to_float();
+            for (int c = 0; c < head_dim; ++c) {
+                s_row[c] *= alpha;
+                sk += s_row[c] * kv[c].to_float();
+            }
             float delta = beta * (vv[r].to_float() - sk);
 
             float out_r = 0.0f;
             for (int c = 0; c < head_dim; ++c) {
-                s_row[c] = alpha * s_row[c] + delta * kv[c].to_float();
+                s_row[c] += delta * kv[c].to_float();
                 out_r += s_row[c] * qv[c].to_float();
             }
             float sig_z = 1.0f / (1.0f + std::exp(-zv[r].to_float()));
             ov[r] = half_t::from_float(out_r * sig_z);
         }
+    }
+}
+
+void qwen4_gdn_prefill_chunk(
+    ExecContext& ctx,
+    const half_t* qkv_in,
+    int qkv_stride,
+    const float*  alpha_decay,
+    const float*  beta_update,
+    float* state_s,
+    half_t* o_out,
+    int out_stride,
+    int M, int num_v_heads, int head_dim,
+    const uint32_t* src_slots,
+    const uint32_t* dst_slots,
+    size_t state_slot_stride) {
+
+    const size_t slot_elems = state_slot_stride ? state_slot_stride : (static_cast<size_t>(num_v_heads) * head_dim * head_dim);
+    for (int m = 0; m < M; ++m) {
+        const half_t* tok = qkv_in + static_cast<size_t>(m) * qkv_stride;
+        float* dst_s = state_s;
+        if (src_slots && dst_slots) {
+            const float* src_s = state_s + static_cast<size_t>(src_slots[m]) * slot_elems;
+            dst_s = state_s + static_cast<size_t>(dst_slots[m]) * slot_elems;
+            if (dst_s != src_s) {
+                std::memcpy(dst_s, src_s, slot_elems * sizeof(float));
+            }
+        }
+        qwen4_gdn_decode_step(
+            ctx, tok, tok, tok, alpha_decay, beta_update, tok,
+            dst_s, o_out + static_cast<size_t>(m) * out_stride,
+            num_v_heads, head_dim);
     }
 }
 
@@ -793,6 +1097,458 @@ void embedding_lookup(
                 uint8_t q = (k_in & 1) ? (b >> 4) : (b & 0x0F);
                 dst[k] = half_t::from_float(static_cast<float>(q) * sc + szp);
             }
+        }
+    }
+}
+
+void qwen4_hc_broadcast(
+    ExecContext& /*ctx*/,
+    const half_t* x_embd,
+    half_t* R_out,
+    int M, int H, int hc) {
+    for (int m = 0; m < M; ++m) {
+        for (int c = 0; c < hc; ++c) {
+            std::memcpy(R_out + (static_cast<size_t>(m) * hc + c) * H,
+                        x_embd + static_cast<size_t>(m) * H,
+                        static_cast<size_t>(H) * sizeof(half_t));
+        }
+    }
+}
+
+void qwen4_hc_stream_rmsnorm(
+    ExecContext& /*ctx*/,
+    const half_t* R_in,
+    const half_t* w_norm,
+    half_t* xn_out,
+    int M, int H, int hc, float eps) {
+    for (int m = 0; m < M; ++m) {
+        for (int c = 0; c < hc; ++c) {
+            const half_t* src = R_in + (static_cast<size_t>(m) * hc + c) * H;
+            const half_t* w   = w_norm + static_cast<size_t>(c) * H;
+            half_t*       dst = xn_out + (static_cast<size_t>(m) * hc + c) * H;
+            float sum_sq = 0.0f;
+            for (int d = 0; d < H; ++d) { float v = src[d].to_float(); sum_sq += v * v; }
+            float inv_rms = 1.0f / std::sqrt(sum_sq / static_cast<float>(H) + eps);
+            for (int d = 0; d < H; ++d) {
+                dst[d] = half_t::from_float(src[d].to_float() * inv_rms * w[d].to_float());
+            }
+        }
+    }
+}
+
+void qwen4_hc_silu_div(
+    ExecContext& /*ctx*/,
+    half_t* lo_inout,
+    int M, int hc_lr, int hc) {
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    const size_t total = static_cast<size_t>(M) * hc_lr;
+    for (size_t i = 0; i < total; ++i) {
+        float x = lo_inout[i].to_float() * inv_hc;
+        lo_inout[i] = half_t::from_float(x / (1.0f + std::exp(-x)));
+    }
+}
+
+void qwen4_hc_mix(
+    ExecContext& /*ctx*/,
+    const half_t* xn,
+    const half_t* gate_up,
+    half_t* mixed_out,
+    int M, int H, int hc) {
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    for (int m = 0; m < M; ++m) {
+        for (int d = 0; d < H; ++d) {
+            float sum = 0.0f;
+            for (int c = 0; c < hc; ++c) {
+                size_t off = (static_cast<size_t>(m) * hc + c) * H + d;
+                float sig = 1.0f / (1.0f + std::exp(-gate_up[off].to_float()));
+                sum += xn[off].to_float() * sig;
+            }
+            mixed_out[static_cast<size_t>(m) * H + d] = half_t::from_float(sum * inv_hc);
+        }
+    }
+}
+
+void qwen4_hc_write(
+    ExecContext& /*ctx*/,
+    half_t* R_inout,
+    const half_t* block_out,
+    const half_t* inject,
+    int M, int H, int hc, int inj_stride) {
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    for (int m = 0; m < M; ++m) {
+        for (int c = 0; c < hc; ++c) {
+            float w = 2.0f / (1.0f + std::exp(-inject[static_cast<size_t>(m) * inj_stride + c].to_float() * inv_hc));
+            half_t* r = R_inout + (static_cast<size_t>(m) * hc + c) * H;
+            const half_t* bo = block_out + static_cast<size_t>(m) * H;
+            for (int d = 0; d < H; ++d) {
+                r[d] = half_t::from_float(r[d].to_float() + bo[d].to_float() * w);
+            }
+        }
+    }
+}
+
+void qwen4_hc_silu_up_mix(
+    ExecContext& ctx,
+    const half_t* xn,
+    const half_t* lo,
+    const PackedWeightMatrix& W_up,
+    half_t* mixed_out,
+    half_t* gate_scratch,
+    int M, int H, int hc, int hc_lr) {
+    qwen4_hc_silu_div(ctx, const_cast<half_t*>(lo), M, hc_lr, hc);
+    linear_forward(ctx, lo, W_up, nullptr, gate_scratch, M);
+    qwen4_hc_mix(ctx, xn, gate_scratch, mixed_out, M, H, hc);
+}
+
+void qwen4_mtp_concat_eh(
+    ExecContext& /*ctx*/,
+    const half_t* emb_norm,
+    const half_t* h_norm,
+    half_t*       eh_out,
+    int M, int H, int hc) {
+    for (int m = 0; m < M; ++m) {
+        const half_t* e_m = emb_norm + static_cast<size_t>(m) * H;
+        for (int s = 0; s < hc; ++s) {
+            const half_t* h_ms = h_norm + (static_cast<size_t>(m) * hc + s) * H;
+            half_t* dst = eh_out + (static_cast<size_t>(m) * hc + s) * (2 * H);
+            std::memcpy(dst,     e_m,  static_cast<size_t>(H) * sizeof(half_t));
+            std::memcpy(dst + H, h_ms, static_cast<size_t>(H) * sizeof(half_t));
+        }
+    }
+}
+
+void argmax_f16(
+    ExecContext& /*ctx*/,
+    const half_t* logits,
+    int vocab_size,
+    float* /*partial_vals*/,
+    int32_t* /*partial_idxs*/,
+    int32_t* out_id) {
+    int32_t best_i = 0;
+    float best_v = logits[0].to_float();
+    for (int i = 1; i < vocab_size; ++i) {
+        float v = logits[i].to_float();
+        if (v > best_v) { best_v = v; best_i = i; }
+    }
+    out_id[0] = best_i;
+}
+
+void sample_token_f16(
+    ExecContext& /*ctx*/,
+    const half_t* logits,
+    int vocab_size,
+    float temperature,
+    int top_k,
+    float top_p,
+    uint32_t rng_seed,
+    float* /*partial_vals*/,
+    int32_t* /*partial_idxs*/,
+    int32_t* out_id,
+    const float*    dev_temperature,
+    const int32_t*  dev_top_k,
+    const float*    dev_top_p,
+    const uint32_t* dev_rng_seed,
+    const uint8_t*  seen_mask,
+    float           presence_penalty,
+    const float*    dev_presence_penalty) {
+
+    const float temp  = dev_temperature ? *dev_temperature : temperature;
+    const int   k_req = dev_top_k ? *dev_top_k : top_k;
+    const float p_req = dev_top_p ? *dev_top_p : top_p;
+    const float pen   = dev_presence_penalty ? *dev_presence_penalty : presence_penalty;
+    uint64_t    rng   = static_cast<uint64_t>(dev_rng_seed ? *dev_rng_seed : rng_seed);
+    if (rng == 0) rng = 42;
+
+    auto adj_logit = [&](int i) -> float {
+        float v = logits[i].to_float();
+        if (seen_mask && pen > 0.0f && seen_mask[i]) v -= pen;
+        return v;
+    };
+
+    if (temp <= 1e-5f || k_req <= 1) {
+        int32_t best_i = 0;
+        float best_v = adj_logit(0);
+        for (int i = 1; i < vocab_size; ++i) {
+            float v = adj_logit(i);
+            if (v > best_v) { best_v = v; best_i = i; }
+        }
+        out_id[0] = best_i;
+        return;
+    }
+
+    const int K = std::min(vocab_size, std::min(64, std::max(1, k_req)));
+    std::vector<int32_t> idx(vocab_size);
+    for (int i = 0; i < vocab_size; ++i) idx[i] = i;
+    std::partial_sort(idx.begin(), idx.begin() + K, idx.end(),
+                      [&](int32_t a, int32_t b) { return adj_logit(a) > adj_logit(b); });
+
+    float max_l = adj_logit(idx[0]);
+    float probs[64];
+    float sum = 0.0f;
+    for (int i = 0; i < K; ++i) {
+        probs[i] = std::exp((adj_logit(idx[i]) - max_l) / temp);
+        sum += probs[i];
+    }
+    for (int i = 0; i < K; ++i) probs[i] /= sum;
+
+    float cum = 0.0f;
+    int cutoff = K;
+    for (int i = 0; i < K; ++i) {
+        cum += probs[i];
+        if (cum >= p_req) { cutoff = i + 1; break; }
+    }
+    float renorm = 0.0f;
+    for (int i = 0; i < cutoff; ++i) renorm += probs[i];
+
+    rng ^= rng >> 12;
+    rng ^= rng << 25;
+    rng ^= rng >> 27;
+    double r = static_cast<double>((rng * 0x2545F4914F6CDD1DULL) >> 11) * (1.0 / 9007199254740992.0);
+    float acc = 0.0f;
+    int32_t chosen = idx[0];
+    for (int i = 0; i < cutoff; ++i) {
+        acc += probs[i] / renorm;
+        if (r <= acc) { chosen = idx[i]; break; }
+    }
+    out_id[0] = chosen;
+}
+
+void mark_seen_tokens(
+    ExecContext& /*ctx*/,
+    uint8_t* seen_mask,
+    int vocab_size,
+    const int32_t* dev_tokens,
+    int count) {
+    if (!seen_mask || !dev_tokens || count <= 0) return;
+    for (int i = 0; i < count; ++i) {
+        int32_t t = dev_tokens[i];
+        if (t >= 0 && t < vocab_size) seen_mask[t] = 1;
+    }
+}
+
+void qwen4_gdn_step_full(
+    ExecContext& /*ctx*/,
+    const half_t* qkv_in,
+    const half_t* z_in,
+    const half_t* raw_alpha,
+    const half_t* raw_beta,
+    const float*  conv_w,
+    const float*  dt_bias,
+    const float*  ssm_a,
+    const float*  ssm_norm,
+    float*        conv_state,
+    float*        conv_tmp,
+    float*        state_s,
+    half_t*       o_out,
+    int M, int num_k_heads, int num_v_heads, int head_dim, int d_conv, float eps,
+    const uint32_t* src_slots,
+    const uint32_t* dst_slots,
+    size_t state_slot_stride,
+    size_t conv_slot_stride) {
+
+    const int D = head_dim, h_k = num_k_heads, h_v = num_v_heads;
+    const int qk_d = h_k * D, v_d = h_v * D, C = 2 * qk_d + v_d, hist = d_conv - 1;
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(D));
+    const size_t s_stride = state_slot_stride ? state_slot_stride : (static_cast<size_t>(h_v) * D * D);
+    const size_t c_stride = conv_slot_stride  ? conv_slot_stride  : (static_cast<size_t>(C) * std::max(1, hist));
+
+    for (int m = 0; m < M; ++m) {
+        const half_t* qkv_m = qkv_in + static_cast<size_t>(m) * C;
+        const half_t* z_m   = z_in   + static_cast<size_t>(m) * v_d;
+        const half_t* al_m  = raw_alpha + static_cast<size_t>(m) * h_v;
+        const half_t* be_m  = raw_beta  + static_cast<size_t>(m) * h_v;
+        half_t*       out_m = o_out  + static_cast<size_t>(m) * v_d;
+
+        const float* src_cs_base = (src_slots && dst_slots) ? (conv_state + static_cast<size_t>(src_slots[m]) * c_stride) : conv_state;
+        float*       dst_cs_base = (src_slots && dst_slots) ? (conv_state + static_cast<size_t>(dst_slots[m]) * c_stride) : conv_state;
+        const float* src_s_base  = (src_slots && dst_slots) ? (state_s    + static_cast<size_t>(src_slots[m]) * s_stride) : state_s;
+        float*       dst_s_base  = (src_slots && dst_slots) ? (state_s    + static_cast<size_t>(dst_slots[m]) * s_stride) : state_s;
+
+        for (int c = 0; c < C; ++c) {
+            const float* src_cs = src_cs_base + static_cast<size_t>(c) * hist;
+            float*       dst_cs = dst_cs_base + static_cast<size_t>(c) * hist;
+            const float* kw = conv_w + static_cast<size_t>(c) * d_conv;
+            float x_new = qkv_m[c].to_float();
+            float acc = 0.0f;
+            for (int t = 0; t < hist; ++t) acc += src_cs[t] * kw[t];
+            acc += x_new * kw[hist];
+            for (int t = 0; t + 1 < hist; ++t) dst_cs[t] = src_cs[t + 1];
+            if (hist > 0) dst_cs[hist - 1] = x_new;
+            conv_tmp[c] = acc / (1.0f + std::exp(-acc));
+        }
+
+        for (int head = 0; head < 2 * h_k; ++head) {
+            float* vec = conv_tmp + static_cast<size_t>(head) * D;
+            float sum_sq = 0.0f;
+            for (int d = 0; d < D; ++d) sum_sq += vec[d] * vec[d];
+            float inv = 1.0f / std::sqrt(sum_sq + eps);
+            if (head < h_k) inv *= q_scale;
+            for (int d = 0; d < D; ++d) vec[d] *= inv;
+        }
+
+        for (int h = 0; h < h_v; ++h) {
+            int kh = h % h_k;
+            float a_in = al_m[h].to_float() + dt_bias[h];
+            float sp   = (a_in > 20.0f) ? a_in : std::log(1.0f + std::exp(a_in));
+            float dec  = std::exp(sp * ssm_a[h]);
+            float beta = 1.0f / (1.0f + std::exp(-be_m[h].to_float()));
+            const float* q_vec = conv_tmp + static_cast<size_t>(kh) * D;
+            const float* k_vec = conv_tmp + static_cast<size_t>(qk_d + kh * D);
+            float* v_vec = conv_tmp + static_cast<size_t>(2 * qk_d) + static_cast<size_t>(h) * D;
+            const float* src_S_h = src_s_base + static_cast<size_t>(h) * D * D;
+            float*       dst_S_h = dst_s_base + static_cast<size_t>(h) * D * D;
+            float sum_sq = 0.0f;
+            for (int j = 0; j < D; ++j) {
+                float sk = 0.0f;
+                for (int i = 0; i < D; ++i) {
+                    float s = src_S_h[i * D + j] * dec;
+                    dst_S_h[i * D + j] = s;
+                    sk += s * k_vec[i];
+                }
+                float delta = (v_vec[j] - sk) * beta;
+                float o_hj = 0.0f;
+                for (int i = 0; i < D; ++i) {
+                    float s = dst_S_h[i * D + j] + k_vec[i] * delta;
+                    dst_S_h[i * D + j] = s;
+                    o_hj += s * q_vec[i];
+                }
+                v_vec[j] = o_hj;
+                sum_sq += o_hj * o_hj;
+            }
+            float inv_rms = 1.0f / std::sqrt(sum_sq / static_cast<float>(D) + eps);
+            for (int d = 0; d < D; ++d) {
+                float zg = 1.0f / (1.0f + std::exp(-z_m[static_cast<size_t>(h) * D + d].to_float()));
+                out_m[static_cast<size_t>(h) * D + d] = half_t::from_float(v_vec[d] * inv_rms * ssm_norm[d] * zg);
+            }
+        }
+    }
+}
+
+void qwen4_qsa_unpack_qkv(
+    ExecContext& /*ctx*/,
+    const half_t* q_full,
+    const half_t* k_in,
+    const half_t* v_in,
+    half_t*       qkv_out,
+    int M, int num_q_heads, int num_kv_heads, int head_dim) {
+    const int q_dim = num_q_heads * head_dim, kv_dim = num_kv_heads * head_dim;
+    const int stride = q_dim + 2 * kv_dim;
+    for (int m = 0; m < M; ++m) {
+        half_t* dst = qkv_out + static_cast<size_t>(m) * stride;
+        for (int h = 0; h < num_q_heads; ++h) {
+            std::memcpy(dst + h * head_dim,
+                        q_full + (static_cast<size_t>(m) * num_q_heads + h) * (2 * head_dim),
+                        static_cast<size_t>(head_dim) * sizeof(half_t));
+        }
+        std::memcpy(dst + q_dim,          k_in + static_cast<size_t>(m) * kv_dim, static_cast<size_t>(kv_dim) * sizeof(half_t));
+        std::memcpy(dst + q_dim + kv_dim, v_in + static_cast<size_t>(m) * kv_dim, static_cast<size_t>(kv_dim) * sizeof(half_t));
+    }
+}
+
+void qwen4_qsa_apply_gate(
+    ExecContext& /*ctx*/,
+    half_t*       attn_inout,
+    const half_t* q_full,
+    int M, int num_q_heads, int head_dim) {
+    const int q_dim = num_q_heads * head_dim;
+    for (int m = 0; m < M; ++m) {
+        for (int h = 0; h < num_q_heads; ++h) {
+            for (int d = 0; d < head_dim; ++d) {
+                float g = q_full[(static_cast<size_t>(m) * num_q_heads + h) * (2 * head_dim) + head_dim + d].to_float();
+                float sig = 1.0f / (1.0f + std::exp(-g));
+                size_t off = static_cast<size_t>(m) * q_dim + h * head_dim + d;
+                attn_inout[off] = half_t::from_float(attn_inout[off].to_float() * sig);
+            }
+        }
+    }
+}
+
+void qwen4_shared_expert_gate_add(
+    ExecContext& /*ctx*/,
+    const half_t* x_norm,
+    const half_t* gate_w,
+    const half_t* shared_out,
+    half_t*       dst_inout,
+    int M, int H) {
+    for (int m = 0; m < M; ++m) {
+        const half_t* xm = x_norm + static_cast<size_t>(m) * H;
+        const half_t* sm = shared_out + static_cast<size_t>(m) * H;
+        half_t*       dm = dst_inout + static_cast<size_t>(m) * H;
+        float dot = 0.0f;
+        for (int i = 0; i < H; ++i) dot += xm[i].to_float() * gate_w[i].to_float();
+        float g = 1.0f / (1.0f + std::exp(-dot));
+        for (int i = 0; i < H; ++i) {
+            dm[i] = half_t::from_float(dm[i].to_float() + sm[i].to_float() * g);
+        }
+    }
+}
+
+void qwen4_ple_postops(
+    ExecContext& /*ctx*/,
+    half_t*       R_inout,
+    const half_t* key_in,
+    const half_t* val_in,
+    const float*  norm_key,
+    const float*  norm_query,
+    const float*  norm_conv,
+    const float*  conv_w,
+    float*        hist_state,
+    float*        tmp_buf,
+    int M, int H, int hc, int d_conv, int ngram_size, float eps) {
+
+    const int hc_dim    = hc * H;
+    const int hist_rows = (d_conv - 1) * ngram_size;
+    const float inv_sqrt_h = 1.0f / std::sqrt(static_cast<float>(H));
+    float* gated_buf  = tmp_buf;
+    float* normed_buf = tmp_buf + hc_dim;
+
+    for (int m = 0; m < M; ++m) {
+        half_t*       r_m = R_inout + static_cast<size_t>(m) * hc_dim;
+        const half_t* k_m = key_in  + static_cast<size_t>(m) * hc_dim;
+        const half_t* v_m = val_in  + static_cast<size_t>(m) * H;
+
+        for (int c = 0; c < hc; ++c) {
+            int base = c * H;
+            float ksq = 0.0f, qsq = 0.0f;
+            for (int d = 0; d < H; ++d) {
+                float kv = k_m[base + d].to_float();
+                float qv = r_m[base + d].to_float();
+                ksq += kv * kv;
+                qsq += qv * qv;
+            }
+            float inv_rk = 1.0f / std::sqrt(ksq / static_cast<float>(H) + eps);
+            float inv_rq = 1.0f / std::sqrt(qsq / static_cast<float>(H) + eps);
+            float dot = 0.0f;
+            for (int d = 0; d < H; ++d) {
+                dot += (k_m[base + d].to_float() * inv_rk * norm_key[base + d]) *
+                       (r_m[base + d].to_float() * inv_rq * norm_query[base + d]);
+            }
+            float s = dot * inv_sqrt_h;
+            float s_srt = (s >= 0.0f ? 1.0f : -1.0f) * std::sqrt(std::max(std::fabs(s), 1e-6f));
+            float gate  = 1.0f / (1.0f + std::exp(-s_srt));
+
+            float gsq = 0.0f;
+            for (int d = 0; d < H; ++d) {
+                float g = v_m[d].to_float() * gate;
+                gated_buf[base + d] = g;
+                gsq += g * g;
+            }
+            float inv_rg = 1.0f / std::sqrt(gsq / static_cast<float>(H) + eps);
+            for (int d = 0; d < H; ++d) {
+                normed_buf[base + d] = gated_buf[base + d] * inv_rg * norm_conv[base + d];
+            }
+        }
+        for (int ch = 0; ch < hc_dim; ++ch) {
+            float* hs = hist_state + static_cast<size_t>(ch) * hist_rows;
+            const float* kw = conv_w + static_cast<size_t>(ch) * d_conv;
+            float cur = normed_buf[ch];
+            float conv = 0.0f;
+            for (int tap = 0; tap < d_conv - 1; ++tap) conv += hs[tap * ngram_size] * kw[tap];
+            conv += cur * kw[d_conv - 1];
+            for (int r = 0; r + 1 < hist_rows; ++r) hs[r] = hs[r + 1];
+            hs[hist_rows - 1] = cur;
+            float silu_c = conv / (1.0f + std::exp(-conv));
+            r_m[ch] = half_t::from_float(r_m[ch].to_float() + gated_buf[ch] + silu_c);
         }
     }
 }
