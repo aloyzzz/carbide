@@ -5,7 +5,7 @@ Carbide is a single-process C++20 Qwen inference engine tuned for GGUF `Q4_K_M` 
 ```mermaid
 flowchart TB
     subgraph Frontends["Front ends"]
-        CLI["main.cpp<br/>selftest · inspect · repack · benchmark<br/>sanity · diagnose · serve · run"]
+        CLI["main.cpp<br/>selftest · inspect · repack · benchmark<br/>sanity · divergence · diagnose · serve · run"]
         HTTP["http_server.cpp<br/>blocking HTTP/1.1 · JSON · SSE"]
     end
 
@@ -83,7 +83,7 @@ flowchart TB
 | `src/kernels/esimd/qwen_decode_esimd_b60.cpp` | 1559 | 128-GRF Split-K decode GEMVs, batched no-split kernels, grouped MoE decode |
 | `src/kernels/esimd/qwen_fused_ops_b60.cpp` | 2316 | op dispatch, norm/RoPE/attention, MoE router, sampling, GDN, HC, PLE |
 | `src/server/http_server.cpp` | 397 | blocking HTTP/1.1 with chunked SSE |
-| `src/main.cpp` | 754 | CLI, GGUF sanity check, hardware benchmark |
+| `src/main.cpp` | 1327 | CLI, GGUF sanity and quantization-divergence checks, hardware benchmark |
 | `tests/test_carbide.cpp` | 428 | 9-test CTest executable |
 | `tools/repack_gguf_to_b60.py` | 126 | standalone NumPy repacker + self-check; not linked |
 | `scripts/build_b60.sh` | 32 | icpx + oneAPI CMake wrapper and runtime env hints |
@@ -570,6 +570,7 @@ Streaming returns `text/event-stream` with `Transfer-Encoding: chunked`: `send_s
 | `--inspect-gguf <f>` | | `summary()` |
 | `--repack <in.gguf> <out.b60w4>` | | `convert_gguf_to_b60w4`, prints elapsed ms |
 | `--sanity-gguf <f>` | `--mtp-depth`, `--mtp-model`, `--max-tokens`, `--max-context`, `--strict-vram` | real-tensor kernel check, then optional full GGUF+MTP generation |
+| `--divergence-gguf <f> [shards...]` | | sampled packed-vs-dequantized output error by tensor role |
 | `--benchmark` | `--profile q4_k_m\|q4_k_l\|g128`, `--arch qwen2.5\|qwen3\|qwen3moe\|qwen4`, `--mtp-depth`, `--diagnose` | self-test, synthetic prefill/decode + MTP stats |
 | `--bench-qwen4-b60 [gguf]` | | SYCL-only: cold-L2 decode bandwidth, grouped/batched MoE, GDN, prefill DPAS, MTP projections |
 | `--serve` | `--host`, `--port`, `--model`, `--arch`, `--profile`, `--mtp-depth`, `--mtp-conf`, `--mtp-model`, `--ple-gguf`, `--max-context`, `--strict-vram`, `--diagnose`, `--diagnose-ops`, `--diagnose-level` | self-test, load, print roofline, serve |
@@ -577,6 +578,7 @@ Streaming returns `text/event-stream` with `Transfer-Encoding: chunked`: `send_s
 | `--run <b60w4>` | `--max-tokens` | load container and greedy-generate from `{1,2,3,4}` |
 
 `--serve` and `--benchmark` abort when the startup self-test fails; `--sanity-gguf` runs the real-tensor check first and only continues to generation when `--mtp-depth > 0`. `--serve` loads `.gguf` by extension, otherwise `.b60w4`, otherwise a synthetic preset.
+`--divergence-gguf` uses deterministic Gaussian FP16 activations, at most 64 rows, and experts 0/middle/last for 3-D MoE tensors. It measures packed-kernel output error against GGUF dequantization, not end-to-end logits or KL divergence.
 
 ## Self-test and tests
 

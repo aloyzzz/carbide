@@ -7,6 +7,16 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <iomanip>
+#include <limits>
+#include <map>
+#include <random>
+#include <tuple>
+#include <cctype>
+
 
 namespace {
 
@@ -22,6 +32,7 @@ void print_usage() {
         << "  carbide --diagnose [--model <path.gguf|.b60w4>] [--ple-gguf <path>] [--mtp-depth N] [--max-context N] [--max-tokens N] [--prompt-tokens N]\n"
         << "  carbide --bench-qwen4-b60 [trunk40.gguf]\n"
         << "  carbide --sanity-gguf <model.gguf>\n"
+        << "  carbide --divergence-gguf <model.gguf> [more shards...]\n"
         << "  carbide --serve [--host 127.0.0.1] [--port 8091] [--arch qwen4] [--profile q4_k_l] [--mtp-depth 3] [--model <path.b60w4>] [--diagnose|--diagnose-ops]\n"
         << "  carbide --run <model.b60w4> [--max-tokens N]\n";
 }
@@ -449,6 +460,537 @@ static int run_gguf_real_weight_sanity(const std::string& gguf_path) {
     return all_ok ? 0 : 1;
 }
 
+namespace {
+
+struct DivergenceMetric {
+    double sq_err = 0.0;
+    double sq_ref = 0.0;
+    double dot = 0.0;
+    double sq_got = 0.0;
+    bool nonfinite = false;
+
+    void add(double ref, double got) {
+        if (!std::isfinite(ref) || !std::isfinite(got)) {
+            nonfinite = true;
+            return;
+        }
+        const double delta = ref - got;
+        sq_err += delta * delta;
+        sq_ref += ref * ref;
+        dot += ref * got;
+        sq_got += got * got;
+    }
+
+    void merge(const DivergenceMetric& other) {
+        sq_err += other.sq_err;
+        sq_ref += other.sq_ref;
+        dot += other.dot;
+        sq_got += other.sq_got;
+        nonfinite |= other.nonfinite;
+    }
+
+    double rel() const {
+        if (sq_ref > 0.0) return std::sqrt(sq_err / sq_ref);
+        return sq_err == 0.0 ? 0.0 : std::numeric_limits<double>::infinity();
+    }
+
+    double cosine() const {
+        const double denom = std::sqrt(sq_ref) * std::sqrt(sq_got);
+        if (denom > 0.0) return dot / denom;
+        return sq_ref == 0.0 && sq_got == 0.0 ? 1.0 : 0.0;
+    }
+};
+
+struct DivergenceBucket {
+    size_t tensors = 0;
+    double params = 0.0;
+    double sum_rel = 0.0;
+    double max_rel = 0.0;
+    double min_cos = 1.0;
+    size_t overflow = 0;
+    size_t underflow = 0;
+    bool nonfinite = false;
+};
+
+using DivergenceKey = std::tuple<std::string, std::string, std::string>;
+
+static bool ref_row_f32(
+    const uint8_t* raw, carbide::GGMLType type, int row, int K, float* out) {
+    switch (type) {
+        case carbide::GGMLType::Q4_K:
+            carbide::dequantize_row_q4_k(
+                reinterpret_cast<const carbide::BlockQ4K*>(raw) + static_cast<size_t>(row) * (K / 256), out, K);
+            return true;
+        case carbide::GGMLType::Q5_K:
+            carbide::dequantize_row_q5_k(
+                reinterpret_cast<const carbide::BlockQ5K*>(raw) + static_cast<size_t>(row) * (K / 256), out, K);
+            return true;
+        case carbide::GGMLType::Q6_K:
+            carbide::dequantize_row_q6_k(
+                reinterpret_cast<const carbide::BlockQ6K*>(raw) + static_cast<size_t>(row) * (K / 256), out, K);
+            return true;
+        case carbide::GGMLType::IQ4_XS:
+            carbide::dequantize_row_iq4_xs(
+                reinterpret_cast<const carbide::BlockIQ4XS*>(raw) + static_cast<size_t>(row) * (K / 256), out, K);
+            return true;
+        case carbide::GGMLType::Q8_0:
+            carbide::dequantize_row_q8_0(
+                reinterpret_cast<const carbide::BlockQ8_0*>(raw) + static_cast<size_t>(row) * (K / 32), out, K);
+            return true;
+        case carbide::GGMLType::IQ4_NL:
+            carbide::dequantize_row_iq4_nl(
+                reinterpret_cast<const carbide::BlockIQ4NL*>(raw) + static_cast<size_t>(row) * (K / 32), out, K);
+            return true;
+        case carbide::GGMLType::F16: {
+            const auto* src = reinterpret_cast<const carbide::half_t*>(raw) + static_cast<size_t>(row) * K;
+            for (int k = 0; k < K; ++k) out[k] = src[k].to_float();
+            return true;
+        }
+        case carbide::GGMLType::BF16: {
+            const auto* src = reinterpret_cast<const uint16_t*>(raw) + static_cast<size_t>(row) * K;
+            for (int k = 0; k < K; ++k) out[k] = carbide::bf16_to_float(src[k]);
+            return true;
+        }
+        case carbide::GGMLType::F32:
+            std::memcpy(out, reinterpret_cast<const float*>(raw) + static_cast<size_t>(row) * K,
+                        static_cast<size_t>(K) * sizeof(float));
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool matrix_type_supported(carbide::GGMLType type, int K) {
+    switch (type) {
+        case carbide::GGMLType::Q4_K:
+        case carbide::GGMLType::Q5_K:
+        case carbide::GGMLType::Q6_K:
+        case carbide::GGMLType::IQ4_XS:
+        case carbide::GGMLType::IQ4_NL:
+            return K > 0 && K % 256 == 0;
+        case carbide::GGMLType::Q8_0:
+            return K > 0 && K % 32 == 0;
+        case carbide::GGMLType::F16:
+        case carbide::GGMLType::BF16:
+        case carbide::GGMLType::F32:
+            return K > 0;
+        default:
+            return false;
+    }
+}
+
+static bool pair_type_supported(carbide::GGMLType type) {
+    switch (type) {
+        case carbide::GGMLType::Q4_K:
+        case carbide::GGMLType::Q5_K:
+        case carbide::GGMLType::Q6_K:
+        case carbide::GGMLType::Q8_0:
+        case carbide::GGMLType::IQ4_XS:
+        case carbide::GGMLType::F16:
+        case carbide::GGMLType::BF16:
+        case carbide::GGMLType::F32:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static std::string divergence_format_name(carbide::QuantFormat format) {
+    switch (format) {
+        case carbide::QuantFormat::W4_B60_VNNI2_G32: return "W4_G32";
+        case carbide::QuantFormat::W4_B60_VNNI2_G128: return "W4_G128";
+        case carbide::QuantFormat::W4_B60_SWIGLU_VNNI2_G32: return "SWIGLU_G32";
+        case carbide::QuantFormat::W4_B60_SWIGLU_VNNI2_G128: return "SWIGLU_G128";
+        case carbide::QuantFormat::Q6_K_B60_VNNI2: return "Q6_K";
+        case carbide::QuantFormat::Q8_0_B60_VNNI2: return "Q8_0";
+        case carbide::QuantFormat::F16: return "F16";
+        default: return "fmt" + std::to_string(static_cast<uint32_t>(format));
+    }
+}
+
+static std::string divergence_role(const carbide::GGUFTensorInfo& info) {
+    std::string role = info.name;
+    if (role.rfind("blk.", 0) == 0) {
+        const size_t end = role.find('.', 4);
+        if (end != std::string::npos &&
+            std::all_of(role.begin() + 4, role.begin() + static_cast<std::ptrdiff_t>(end),
+                        [](unsigned char c) { return std::isdigit(c) != 0; })) {
+            role.erase(0, end + 1);
+        }
+    }
+    if (role.ends_with(".weight")) role.resize(role.size() - 7);
+    else if (role.ends_with(".bias")) role.resize(role.size() - 5);
+    return role;
+}
+
+static double divergence_params(const carbide::GGUFTensorInfo& info) {
+    double count = 1.0;
+    for (uint64_t dim : info.dims) count *= static_cast<double>(dim);
+    return count;
+}
+
+static bool measure_matrix(
+    const carbide::GGUFTensorInfo& info, const uint8_t* raw, int Nfull, int K,
+    carbide::ExecContext& ctx, carbide::StaticArena& arena, DivergenceMetric& metric,
+    std::string& dst, bool force_f16 = false) {
+    const int N = std::min(64, Nfull) & ~15;
+    if (!raw || N < 16 || !matrix_type_supported(info.type, K)) return false;
+
+    constexpr int M = 4;
+    std::mt19937 rng(0x5eed);
+    std::normal_distribution<float> gaussian(0.0f, 1.0f);
+    std::vector<carbide::half_t> A_h(static_cast<size_t>(M) * K);
+    for (auto& a : A_h) a = carbide::half_t::from_float(gaussian(rng));
+
+    carbide::RepackedTensorHost repacked;
+    if (force_f16) {
+        repacked.name = info.name;
+        repacked.format = carbide::QuantFormat::F16;
+        repacked.N = repacked.orig_N = N;
+        repacked.K = repacked.orig_K = K;
+        repacked.group_size = 1;
+        repacked.data.resize(static_cast<size_t>(N) * K * sizeof(carbide::half_t));
+        auto* dst_h = reinterpret_cast<carbide::half_t*>(repacked.data.data());
+        std::vector<float> row_f32(K);
+        for (int r = 0; r < N; ++r) {
+            if (!ref_row_f32(raw, info.type, r, K, row_f32.data())) return false;
+            for (int k = 0; k < K; ++k)
+                dst_h[static_cast<size_t>(r) * K + k] = carbide::half_t::from_float(row_f32[k]);
+        }
+    } else if (info.type == carbide::GGMLType::Q8_0 && K % 256 == 0 &&
+               info.name.ends_with("ffn_down_shexp.weight")) {
+        const int blocks_per_row = K / 256;
+        std::vector<float> row_f32(K);
+        std::vector<carbide::BlockQ4K> q4(static_cast<size_t>(N) * blocks_per_row);
+        const auto* src = reinterpret_cast<const carbide::BlockQ8_0*>(raw);
+        for (int r = 0; r < N; ++r) {
+            carbide::dequantize_row_q8_0(src + static_cast<size_t>(r) * (K / 32), row_f32.data(), K);
+            carbide::quantize_row_q4_k(row_f32.data(), q4.data() + static_cast<size_t>(r) * blocks_per_row, K);
+        }
+        repacked = carbide::repack_q4_k_to_b60_vnni2_g32(q4.data(), N, K, info.name);
+    } else {
+        repacked = carbide::repack_gguf_matrix_to_b60(raw, info.type, N, K, info.name);
+    }
+    if (repacked.data.empty()) return false;
+    dst = divergence_format_name(repacked.format);
+
+    arena.reset();
+    auto W = repacked.upload_to_arena(arena);
+    auto* A_dev = arena.alloc<carbide::half_t>(A_h.size());
+    auto* O_dev = arena.alloc<carbide::half_t>(static_cast<size_t>(M) * N);
+    arena.copy_from_host(A_dev, A_h.data(), A_h.size() * sizeof(carbide::half_t));
+    carbide::kernels::linear_forward(ctx, A_dev, W, nullptr, O_dev, M);
+
+    std::vector<carbide::half_t> got(static_cast<size_t>(M) * N);
+    arena.copy_to_host(got.data(), O_dev, got.size() * sizeof(carbide::half_t));
+    std::vector<float> row_f32(K);
+    for (int n = 0; n < N; ++n) {
+        if (!ref_row_f32(raw, info.type, n, K, row_f32.data())) return false;
+        for (int m = 0; m < M; ++m) {
+            double ref = 0.0;
+            for (int k = 0; k < K; ++k) {
+                ref += static_cast<double>(A_h[static_cast<size_t>(m) * K + k].to_float()) *
+                       static_cast<double>(row_f32[k]);
+            }
+            metric.add(ref, got[static_cast<size_t>(m) * N + n].to_float());
+        }
+    }
+    return true;
+}
+
+static double stable_silu(double x) {
+    if (x >= 0.0) return x / (1.0 + std::exp(-x));
+    const double e = std::exp(x);
+    return x * e / (1.0 + e);
+}
+
+static bool measure_pair(
+    const carbide::GGUFTensorInfo& gate, const uint8_t* gate_raw,
+    const carbide::GGUFTensorInfo& up, const uint8_t* up_raw,
+    int Nfull, int K, carbide::ExecContext& ctx, carbide::StaticArena& arena,
+    DivergenceMetric& metric, std::string& dst) {
+    const int N = std::min(64, Nfull) & ~15;
+    if (!gate_raw || !up_raw || N < 16 || K <= 0 || K % 256 != 0 ||
+        !pair_type_supported(gate.type) || !pair_type_supported(up.type)) return false;
+
+    constexpr int M = 4;
+    std::mt19937 rng(0x5eed);
+    std::normal_distribution<float> gaussian(0.0f, 1.0f);
+    std::vector<carbide::half_t> A_h(static_cast<size_t>(M) * K);
+    for (auto& a : A_h) a = carbide::half_t::from_float(gaussian(rng));
+
+    auto repacked = carbide::repack_gguf_swiglu_to_b60(
+        gate_raw, gate.type, up_raw, up.type, N, K, gate.name);
+    if (repacked.data.empty()) return false;
+    dst = divergence_format_name(repacked.format);
+
+    arena.reset();
+    auto W = repacked.upload_to_arena(arena);
+    auto* A_dev = arena.alloc<carbide::half_t>(A_h.size());
+    auto* Y_dev = arena.alloc<carbide::half_t>(static_cast<size_t>(M) * N);
+    arena.copy_from_host(A_dev, A_h.data(), A_h.size() * sizeof(carbide::half_t));
+    carbide::kernels::fused_swiglu_forward(ctx, A_dev, W, Y_dev, M);
+
+    std::vector<carbide::half_t> got(static_cast<size_t>(M) * N);
+    arena.copy_to_host(got.data(), Y_dev, got.size() * sizeof(carbide::half_t));
+    std::vector<float> gate_row(K), up_row(K);
+    for (int n = 0; n < N; ++n) {
+        if (!ref_row_f32(gate_raw, gate.type, n, K, gate_row.data()) ||
+            !ref_row_f32(up_raw, up.type, n, K, up_row.data())) return false;
+        for (int m = 0; m < M; ++m) {
+            double gate_ref = 0.0;
+            double up_ref = 0.0;
+            for (int k = 0; k < K; ++k) {
+                const double a = A_h[static_cast<size_t>(m) * K + k].to_float();
+                gate_ref += a * gate_row[k];
+                up_ref += a * up_row[k];
+            }
+            metric.add(stable_silu(gate_ref) * up_ref, got[static_cast<size_t>(m) * N + n].to_float());
+        }
+    }
+    return true;
+}
+
+static bool is_swiglu_gate(const std::string& name) {
+    return name.find("ffn_gate_exps.weight") != std::string::npos ||
+           name.find("ffn_gate_shexp.weight") != std::string::npos ||
+           name.find("ffn_gate.weight") != std::string::npos;
+}
+
+static bool is_swiglu_up(const std::string& name) {
+    return name.find("ffn_up_exps.weight") != std::string::npos ||
+           name.find("ffn_up_shexp.weight") != std::string::npos ||
+           name.find("ffn_up.weight") != std::string::npos;
+}
+
+static bool is_lossless_bucket(const DivergenceKey& key) {
+    const auto& src = std::get<1>(key);
+    const auto& dst = std::get<2>(key);
+    return (src == "Q4_K" && dst == "W4_G32") ||
+           (src == "Q6_K" && dst == "Q6_K") ||
+           (src == "Q8_0" && dst == "Q8_0") ||
+           (src == "Q4_K+Q4_K" && dst == "SWIGLU_G32");
+}
+
+static int run_gguf_divergence(const std::vector<std::string>& paths) {
+    std::map<DivergenceKey, DivergenceBucket> buckets;
+    carbide::ExecContext ctx;
+    carbide::StaticArena arena;
+    arena.init_host(64ULL * 1024ULL * 1024ULL);
+    size_t measured = 0;
+    double matrix_weighted_rel = 0.0;
+    double matrix_params = 0.0;
+
+    auto record = [&](const DivergenceKey& key, const DivergenceMetric& metric,
+                      double params, bool is_matrix, size_t overflow = 0, size_t underflow = 0) {
+        auto& bucket = buckets[key];
+        const double rel = metric.rel();
+        ++bucket.tensors;
+        bucket.params += params;
+        bucket.sum_rel += rel;
+        bucket.max_rel = std::max(bucket.max_rel, rel);
+        bucket.min_cos = std::min(bucket.min_cos, metric.cosine());
+        bucket.overflow += overflow;
+        bucket.underflow += underflow;
+        bucket.nonfinite |= metric.nonfinite;
+        if (is_matrix) {
+            matrix_weighted_rel += rel * params;
+            matrix_params += params;
+        }
+        ++measured;
+    };
+
+    for (const auto& path : paths) {
+        carbide::GGUFFile gguf;
+        std::string err;
+        if (!gguf.open(path, err)) {
+            std::cerr << "Error opening GGUF " << path << ": " << err << "\n";
+            return 1;
+        }
+        for (const auto& info : gguf.tensors) {
+            const uint8_t* raw = gguf.tensor_data(info);
+            if (info.dims.size() == 1) {
+                const bool supported = info.type == carbide::GGMLType::F32 ||
+                                       info.type == carbide::GGMLType::BF16 ||
+                                       info.type == carbide::GGMLType::F16;
+                if (!supported || (!info.name.ends_with(".weight") && !info.name.ends_with(".bias")) ||
+                    info.dims[0] == 0 || info.dims[0] > static_cast<uint64_t>(std::numeric_limits<int>::max())) continue;
+                const int len = static_cast<int>(info.dims[0]);
+                if (!raw) continue;
+                const auto got = carbide::load_gguf_vec_as_fp16(raw, info.type, len);
+                std::vector<float> ref(len);
+                if (!ref_row_f32(raw, info.type, 0, len, ref.data())) continue;
+                DivergenceMetric metric;
+                size_t overflow = 0;
+                size_t underflow = 0;
+                for (int i = 0; i < len; ++i) {
+                    const double x = ref[i];
+                    const double g = got[i].to_float();
+                    if (std::fabs(x) > 65504.0) ++overflow;
+                    if (x != 0.0 && std::fabs(x) < 6.1e-5) ++underflow;
+                    metric.add(x, g);
+                }
+                record({divergence_role(info), "F32", "F16"}, metric,
+                       divergence_params(info), false, overflow, underflow);
+                continue;
+            }
+
+            if (info.dims.size() == 3) {
+                if (info.dims[0] > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+                    info.dims[1] > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+                    info.dims[2] == 0 || info.dims[2] > static_cast<uint64_t>(std::numeric_limits<int>::max())) continue;
+                const int K = static_cast<int>(info.dims[0]);
+                const int Nfull = static_cast<int>(info.dims[1]);
+                const int experts = static_cast<int>(info.dims[2]);
+                const bool gate_experts = info.name.find("ffn_gate_exps.weight") != std::string::npos;
+                const bool down_experts = info.name.find("ffn_down_exps.weight") != std::string::npos;
+                if (gate_experts) {
+                    std::string up_name = info.name;
+                    const size_t gate_pos = up_name.find("gate");
+                    if (gate_pos == std::string::npos) continue;
+                    up_name.replace(gate_pos, 4, "up");
+                    const auto* up = gguf.find_tensor(up_name);
+                    if (!up || up->dims != info.dims) continue;
+
+                    const size_t slice_bytes = carbide::ggml_matrix_slice_bytes(info.type, Nfull, K);
+                    const size_t up_slice_bytes = carbide::ggml_matrix_slice_bytes(up->type, Nfull, K);
+                    const int samples[3] = {0, experts / 2, experts - 1};
+                    std::string dst;
+                    DivergenceMetric metric;
+                    bool all_ok = true;
+                    int sample_count = 0;
+                    for (int i = 0; i < 3; ++i) {
+                        bool duplicate = false;
+                        for (int j = 0; j < i; ++j) duplicate |= samples[j] == samples[i];
+                        if (duplicate) continue;
+                        DivergenceMetric sample;
+                        if (!measure_pair(info, raw + static_cast<size_t>(samples[i]) * slice_bytes,
+                                          *up, gguf.tensor_data(*up) + static_cast<size_t>(samples[i]) * up_slice_bytes,
+                                          Nfull, K, ctx, arena, sample, dst)) {
+                            all_ok = false;
+                            break;
+                        }
+                        metric.merge(sample);
+                        ++sample_count;
+                    }
+                    if (all_ok && sample_count > 0) {
+                        record({"ffn_gate+up", std::string(carbide::ggml_type_name(info.type)) + "+" +
+                                carbide::ggml_type_name(up->type), dst},
+                               metric, divergence_params(info) + divergence_params(*up), true);
+                    }
+                } else if (down_experts) {
+                    const size_t slice_bytes = carbide::ggml_matrix_slice_bytes(info.type, Nfull, K);
+                    const int samples[3] = {0, experts / 2, experts - 1};
+                    std::string dst;
+                    DivergenceMetric metric;
+                    bool all_ok = true;
+                    int sample_count = 0;
+                    for (int i = 0; i < 3; ++i) {
+                        bool duplicate = false;
+                        for (int j = 0; j < i; ++j) duplicate |= samples[j] == samples[i];
+                        if (duplicate) continue;
+                        DivergenceMetric sample;
+                        if (!measure_matrix(info, raw + static_cast<size_t>(samples[i]) * slice_bytes,
+                                            Nfull, K, ctx, arena, sample, dst)) {
+                            all_ok = false;
+                            break;
+                        }
+                        metric.merge(sample);
+                        ++sample_count;
+                    }
+                    if (all_ok && sample_count > 0) {
+                        record({divergence_role(info), carbide::ggml_type_name(info.type), dst},
+                               metric, divergence_params(info), true);
+                    }
+                }
+                continue;
+            }
+
+            if (info.dims.size() != 2 || info.dims[0] > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+                info.dims[1] > static_cast<uint64_t>(std::numeric_limits<int>::max())) continue;
+            if (is_swiglu_up(info.name)) continue;
+            const int K = static_cast<int>(info.dims[0]);
+            const int Nfull = static_cast<int>(info.dims[1]);
+            if (info.name.ends_with("ssm_beta_alpha.weight")) {
+                const int N_v = gguf.extract_model_config().gdn_num_v_heads;
+                if (!raw || N_v <= 0 || Nfull != 2 * N_v) continue;
+                const size_t slice_bytes = carbide::ggml_matrix_slice_bytes(info.type, N_v, K);
+                DivergenceMetric beta, alpha, metric;
+                std::string dst;
+                if (measure_matrix(info, raw, N_v, K, ctx, arena, beta, dst, true) &&
+                    measure_matrix(info, raw + slice_bytes, N_v, K, ctx, arena, alpha, dst, true)) {
+                    metric.merge(beta);
+                    metric.merge(alpha);
+                    record({divergence_role(info), carbide::ggml_type_name(info.type), dst},
+                           metric, divergence_params(info), true);
+                }
+                continue;
+            }
+
+            if (is_swiglu_gate(info.name)) {
+                std::string up_name = info.name;
+                const size_t gate_pos = up_name.find("gate");
+                if (gate_pos == std::string::npos) continue;
+                up_name.replace(gate_pos, 4, "up");
+                const auto* up = gguf.find_tensor(up_name);
+                if (!up || up->dims != info.dims) continue;
+                std::string dst;
+                DivergenceMetric metric;
+                if (!measure_pair(info, raw, *up, gguf.tensor_data(*up), Nfull, K, ctx, arena, metric, dst)) continue;
+                record({"ffn_gate+up", std::string(carbide::ggml_type_name(info.type)) + "+" +
+                        carbide::ggml_type_name(up->type), dst},
+                       metric, divergence_params(info) + divergence_params(*up), true);
+                continue;
+            }
+            std::string dst;
+            DivergenceMetric metric;
+            if (!measure_matrix(info, raw, Nfull, K, ctx, arena, metric, dst)) continue;
+            record({divergence_role(info), carbide::ggml_type_name(info.type), dst},
+                   metric, divergence_params(info), true);
+        }
+    }
+
+    if (measured == 0) {
+        std::cout << "no measurable tensors\n";
+        return 1;
+    }
+
+    std::vector<std::pair<DivergenceKey, DivergenceBucket>> rows(buckets.begin(), buckets.end());
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+        return a.second.params > b.second.params;
+    });
+    std::cout << std::fixed << std::setprecision(6)
+              << "role | src -> dst | class | tensors | params(M) | mean rel err | max rel err | min cos | fp16 over/underflow\n";
+    double lossless_max = 0.0;
+    bool has_lossless = false;
+    bool any_nonfinite = false;
+    bool failed_lossless = false;
+    for (const auto& [key, bucket] : rows) {
+        const bool lossless = is_lossless_bucket(key);
+        const double mean = bucket.sum_rel / static_cast<double>(bucket.tensors);
+        std::cout << std::get<0>(key) << " | " << std::get<1>(key) << " -> " << std::get<2>(key)
+                  << " | " << (lossless ? "LOSSLESS" : (std::get<2>(key) == "F16" ? "FP16" : "REQUANT"))
+                  << " | " << bucket.tensors << " | " << bucket.params / 1.0e6
+                  << " | " << mean << " | " << bucket.max_rel << " | " << bucket.min_cos
+                  << " | " << bucket.overflow << "/" << bucket.underflow << "\n";
+        any_nonfinite |= bucket.nonfinite;
+        if (lossless) {
+            has_lossless = true;
+            lossless_max = std::max(lossless_max, bucket.max_rel);
+            failed_lossless |= bucket.max_rel > 5e-3 || bucket.nonfinite;
+        }
+    }
+    std::cout << "lossless-bucket max rel = ";
+    if (has_lossless) std::cout << lossless_max << "\n";
+    else std::cout << "n/a\n";
+    std::cout << "param-weighted mean rel err over all matrices = "
+              << (matrix_params > 0.0 ? matrix_weighted_rel / matrix_params : 0.0) << "\n";
+    return failed_lossless || any_nonfinite ? 1 : 0;
+}
+
+} // namespace
+
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         print_usage();
@@ -487,6 +1029,13 @@ int main(int argc, char** argv) {
         std::cout << "Successfully repacked " << argv[2] << " -> " << argv[3]
                   << " (" << ms << " ms)\n";
         return 0;
+    }
+
+    if (cmd == "--divergence-gguf" && argc >= 3) {
+        std::vector<std::string> paths;
+        paths.reserve(static_cast<size_t>(argc - 2));
+        for (int i = 2; i < argc; ++i) paths.emplace_back(argv[i]);
+        return run_gguf_divergence(paths);
     }
 
     if (cmd == "--sanity-gguf" && argc >= 3) {
