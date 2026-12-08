@@ -168,7 +168,7 @@ void QwenEngine::init_backend_queue() {
         owned_queue_ = std::make_unique<sycl::queue>(sycl::gpu_selector_v, sycl::property::queue::in_order{});
         ctx_.queue = owned_queue_.get();
         decode_graph_.init_sycl(*ctx_.queue);
-        verify_graph_.init_sycl(*ctx_.queue);
+        for (auto& vg : verify_graphs_) vg.init_sycl(*ctx_.queue);
         mtp_draft_graph_.init_sycl(*ctx_.queue);
     }
 #endif
@@ -733,17 +733,11 @@ bool QwenEngine::init_from_gguf(const std::string& gguf_path, int max_context_ov
                     lw.w_gdn_gate = upload_matrix(p + "attn_gate.weight");
                 }
             } else {
-                // Split fused attn_qkv_gate [K, qkv_n + gate_n] along N
-                const int K_qg   = static_cast<int>(t_qkv_gate->dims[0]);
-                const int qkv_n  = 2 * cfg.gdn_num_k_heads * cfg.gdn_head_dim + cfg.gdn_num_v_heads * cfg.gdn_head_dim;
-                const int gate_n = static_cast<int>(t_qkv_gate->dims[1]) - qkv_n;
-                const uint8_t* raw = gguf.tensor_data(*t_qkv_gate);
-                const size_t qkv_bytes = ggml_matrix_slice_bytes(t_qkv_gate->type, qkv_n, K_qg);
-                auto rep_qkv  = repack_gguf_matrix_to_b60(raw, t_qkv_gate->type, qkv_n, K_qg, p + "attn_qkv.weight");
-                auto rep_gate = repack_gguf_matrix_to_b60(raw + qkv_bytes, t_qkv_gate->type, gate_n, K_qg, p + "attn_gate.weight");
-                lw.w_qkv      = rep_qkv.upload_to_arena(weights_.weight_arena);
-                lw.w_gdn_gate = rep_gate.upload_to_arena(weights_.weight_arena);
-                weights_.total_weight_bytes += lw.w_qkv.total_bytes() + lw.w_gdn_gate.total_bytes();
+                // Keep Unsloth fused attn_qkv_gate [K, qkv_n + gate_n] fused!
+                // Eliminates 30 separate attn_gate GEMM launches & 30 buf_x_norm_ reads per step;
+                // qwen4_gdn_step_full reads qkv from [0..qkv_n) and z from [qkv_n..qkv_n+gate_n) strided.
+                lw.w_qkv = upload_matrix(p + "attn_qkv_gate.weight");
+                lw.w_gdn_gate = PackedWeightMatrix{};
             }
             lw.w_o = upload_matrix(gguf.find_tensor(p + "ssm_out.weight") ? (p + "ssm_out.weight") : (p + "attn_output.weight"));
             weights_.active_weight_bytes_per_token += lw.w_qkv.total_bytes() + lw.w_o.total_bytes();
@@ -1279,7 +1273,7 @@ void QwenEngine::init_scratch_and_kv() {
         const int ple_hist_rows = std::max(1, (cfg.ple_conv_kernel - 1) * cfg.ple_ngram_size);
         qwen4_extra_bytes =
             (static_cast<size_t>(chunk) * (3 * hc_dim + hc_lr + std::max(16, cfg.hc_count) + gdn_vd + 2 * gdn_vh + H + H + hc_dim + H)) * sizeof(half_t) +
-            (static_cast<size_t>(gdn_ch) + static_cast<size_t>(hc_dim) * (2 * ple_hist_rows + 2 * static_cast<size_t>(chunk))) * sizeof(float) + 65536;
+            (static_cast<size_t>(MAX_VERIFY_SPEC) * static_cast<size_t>(gdn_ch) + static_cast<size_t>(hc_dim) * (2 * ple_hist_rows + 2 * static_cast<size_t>(chunk))) * sizeof(float) + 65536;
     }
 
     // Batched MoE sorting & grouped XMX intermediate/pair_out scratch
@@ -1337,9 +1331,12 @@ void QwenEngine::init_scratch_and_kv() {
     buf_mtp_tmp_      = scratch_arena_.alloc<half_t>(mtp_h_elems);
     buf_batch_logits_ = scratch_arena_.alloc<half_t>(static_cast<size_t>(MAX_VERIFY_SPEC) * cfg.vocab_size);
     dev_verify_params_ = scratch_arena_.alloc<VerifyParams>(1);
-    buf_argmax_val_        = scratch_arena_.alloc<float>(256);
-    buf_argmax_idx_        = scratch_arena_.alloc<int32_t>(256);
+    const size_t argmax_wg_cap = static_cast<size_t>(std::max(256, (cfg.vocab_size + 255) / 256));
+    buf_argmax_val_        = scratch_arena_.alloc<float>(static_cast<size_t>(MAX_VERIFY_SPEC) * argmax_wg_cap);
+    buf_argmax_idx_        = scratch_arena_.alloc<int32_t>(static_cast<size_t>(MAX_VERIFY_SPEC) * argmax_wg_cap);
+    buf_argmax_sum_        = scratch_arena_.alloc<float>(argmax_wg_cap);
     buf_argmax_out_        = scratch_arena_.alloc<int32_t>(1);
+    buf_draft_conf_        = scratch_arena_.alloc<float>(1);
     buf_verify_tokens_     = scratch_arena_.alloc<int32_t>(MAX_VERIFY_SPEC);
     buf_seen_tokens_       = scratch_arena_.alloc<uint8_t>(cfg.vocab_size);
     buf_seen_tokens_ckpt_  = scratch_arena_.alloc<uint8_t>(cfg.vocab_size);
@@ -1380,7 +1377,7 @@ void QwenEngine::init_scratch_and_kv() {
         buf_gdn_z_    = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * gdn_vd);
         buf_gdn_al_h_ = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * gdn_vh);
         buf_gdn_be_h_ = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * gdn_vh);
-        buf_gdn_conv_ = scratch_arena_.alloc<float>(gdn_ch);
+        buf_gdn_conv_ = scratch_arena_.alloc<float>(static_cast<size_t>(MAX_VERIFY_SPEC) * gdn_ch);
     }
     if (any_hc || cfg.arch == QwenArch::QWEN4_HYBRID) {
         const int ple_hist_rows = std::max(1, (cfg.ple_conv_kernel - 1) * cfg.ple_ngram_size);
@@ -1407,15 +1404,15 @@ void QwenEngine::init_scratch_and_kv() {
     }
     ple_prefetch_count_ = 0;
     decode_graph_.reset();
-    verify_graph_.reset();
+    for (auto& vg : verify_graphs_) vg.reset();
     mtp_draft_graph_.reset();
     decode_graph_tried_    = false;
     decode_graph_ok_       = false;
     decode_graph_mode_     = 0;
-    verify_graph_batch_    = 0;
-    verify_graph_tried_    = false;
-    verify_graph_ok_       = false;
-    verify_graph_argmax_   = false;
+    verify_graph_tried_.fill(false);
+    verify_graph_ok_.fill(false);
+    verify_graph_argmax_.fill(false);
+    verify_graph_any_ok_   = false;
     mtp_draft_graph_tried_ = false;
     mtp_draft_graph_ok_    = false;
     clear_prefix_cache();
@@ -1773,26 +1770,43 @@ void QwenEngine::run_layer_weights(
             ? gdn_pool_.layer_conv_state_base(gdn_idx)
             : gdn_pool_.layer_conv_state(gdn_idx, gdn_pool_.committed_slot);
 
+        const int gdn_qkv_n = 2 * cfg.gdn_num_k_heads * cfg.gdn_head_dim + cfg.gdn_num_v_heads * cfg.gdn_head_dim;
+        const int gdn_v_n   = cfg.gdn_num_v_heads * cfg.gdn_head_dim;
+        const bool fused_qkv_gate = (lw.w_gdn_gate.data == nullptr && lw.has_fused_qkv && lw.w_qkv.N >= gdn_qkv_n + gdn_v_n);
+
         if (lw.ssm_conv1d != nullptr && lw.ssm_a != nullptr && lw.ssm_dt_bias != nullptr &&
-            lw.ssm_norm != nullptr && lw.w_gdn_gate.data != nullptr &&
+            lw.ssm_norm != nullptr && (lw.w_gdn_gate.data != nullptr || fused_qkv_gate) &&
             lw.w_ssm_alpha.data != nullptr && lw.w_ssm_beta.data != nullptr) {
             {
                 ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::GDN_PROJ);
-                kernels::linear_forward(ctx_, buf_x_norm_, lw.w_gdn_gate,  nullptr, buf_gdn_z_,    M);
+                if (!fused_qkv_gate) {
+                    kernels::linear_forward(ctx_, buf_x_norm_, lw.w_gdn_gate, nullptr, buf_gdn_z_, M);
+                }
                 kernels::linear_forward(ctx_, buf_x_norm_, lw.w_ssm_alpha, nullptr, buf_gdn_al_h_, M);
                 kernels::linear_forward(ctx_, buf_x_norm_, lw.w_ssm_beta,  nullptr, buf_gdn_be_h_, M);
             }
             {
                 ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::GDN_RECURRENCE);
+                const half_t* z_ptr  = fused_qkv_gate ? (buf_qkv_ + gdn_qkv_n) : buf_gdn_z_;
+                const int qkv_stride = fused_qkv_gate ? lw.w_qkv.N : gdn_qkv_n;
+                const int z_stride   = fused_qkv_gate ? lw.w_qkv.N : gdn_v_n;
+                const bool pass_specla = use_spec_slots && gdn_pool_.use_specla && dev_verify_params_ != nullptr;
                 kernels::qwen4_gdn_step_full(
-                    ctx_, buf_qkv_, buf_gdn_z_, buf_gdn_al_h_, buf_gdn_be_h_,
+                    ctx_, buf_qkv_, z_ptr, buf_gdn_al_h_, buf_gdn_be_h_,
                     lw.ssm_conv1d, lw.ssm_dt_bias, lw.ssm_a, lw.ssm_norm,
                     conv_ptr, buf_gdn_conv_, state_ptr, buf_attn_out_,
                     M, cfg.gdn_num_k_heads, cfg.gdn_num_v_heads, cfg.gdn_head_dim, cfg.gdn_conv_kernel, cfg.rms_norm_eps,
                     use_spec_slots ? gdn_src_slots : nullptr,
                     use_spec_slots ? gdn_dst_slots : nullptr,
                     gdn_pool_.state_slot_stride(),
-                    gdn_pool_.conv_slot_stride());
+                    gdn_pool_.conv_slot_stride(),
+                    qkv_stride, z_stride,
+                    pass_specla ? gdn_pool_.layer_specla_k(gdn_idx) : nullptr,
+                    pass_specla ? gdn_pool_.layer_specla_delta(gdn_idx) : nullptr,
+                    pass_specla ? gdn_pool_.layer_specla_dec(gdn_idx) : nullptr,
+                    pass_specla ? &dev_verify_params_->gdn_commit_count : nullptr,
+                    pass_specla ? &dev_verify_params_->gdn_specla_bank : nullptr,
+                    pass_specla ? gdn_pool_.specla_k_bank_stride() : 0);
             }
         } else {
             ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::GDN_RECURRENCE);
@@ -1962,7 +1976,13 @@ void QwenEngine::run_decode_m1_body(
         }
         {
             ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::LM_HEAD);
-            kernels::linear_forward(ctx_, buf_x_norm_, weights_.lm_head, nullptr, buf_logits_, 1);
+            if (sample_mode == 2) {
+                kernels::linear_argmax_forward(
+                    ctx_, buf_x_norm_, weights_.lm_head, buf_logits_,
+                    1, cfg.vocab_size, buf_argmax_val_, buf_argmax_idx_, buf_argmax_out_);
+            } else {
+                kernels::linear_forward(ctx_, buf_x_norm_, weights_.lm_head, nullptr, buf_logits_, 1);
+            }
         }
     } else {
         {
@@ -1973,13 +1993,16 @@ void QwenEngine::run_decode_m1_body(
         }
         {
             ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::LM_HEAD);
-            kernels::linear_forward(ctx_, buf_x_norm_, weights_.lm_head, nullptr, buf_logits_, 1);
+            if (sample_mode == 2) {
+                kernels::linear_argmax_forward(
+                    ctx_, buf_x_norm_, weights_.lm_head, buf_logits_,
+                    1, cfg.vocab_size, buf_argmax_val_, buf_argmax_idx_, buf_argmax_out_);
+            } else {
+                kernels::linear_forward(ctx_, buf_x_norm_, weights_.lm_head, nullptr, buf_logits_, 1);
+            }
         }
     }
-    if (sample_mode == 2) {
-        ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::ARGMAX_SAMPLE);
-        kernels::argmax_f16(ctx_, buf_logits_, cfg.vocab_size, buf_argmax_val_, buf_argmax_idx_, buf_argmax_out_);
-    } else if (sample_mode == 3) {
+    if (sample_mode == 3) {
         ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::ARGMAX_SAMPLE);
         const float temp  = sampling ? sampling->temperature : 0.7f;
         const int   top_k = sampling ? sampling->top_k : 20;
@@ -2002,6 +2025,25 @@ void QwenEngine::run_decode_m1_body(
     }
 }
 
+void QwenEngine::flush_pending_gdn_specla() {
+    if (!gdn_pool_.use_specla || gdn_pool_.pending_commit_count <= 0) return;
+    const auto& cfg = weights_.config;
+    const int read_bank = 1 - (gdn_pool_.specla_bank & 1);
+    for (int l = 0; l < gdn_pool_.num_gdn_layers; ++l) {
+        kernels::qwen4_gdn_specla_commit(
+            ctx_,
+            gdn_pool_.layer_state(l, 0),
+            gdn_pool_.layer_specla_k(l),
+            gdn_pool_.layer_specla_delta(l),
+            gdn_pool_.layer_specla_dec(l),
+            gdn_pool_.pending_commit_count,
+            read_bank,
+            gdn_pool_.specla_k_bank_stride(),
+            cfg.gdn_num_k_heads, cfg.gdn_num_v_heads, cfg.gdn_head_dim);
+    }
+    gdn_pool_.pending_commit_count = 0;
+}
+
 void QwenEngine::mark_seen_host_tokens(const int32_t* tokens, int count) {
     if (!buf_seen_tokens_ || !buf_seen_tok_tmp_ || !tokens || count <= 0) return;
     const int chunk = weights_.config.chunked_prefill_size;
@@ -2013,6 +2055,7 @@ void QwenEngine::mark_seen_host_tokens(const int32_t* tokens, int count) {
 }
 
 int32_t QwenEngine::forward_decode_greedy(int32_t token_id, int pos) {
+    flush_pending_gdn_specla();
     const bool diag_on  = (diagnose_level_ != DiagnoseLevel::OFF);
     const bool ops_diag = (diagnose_level_ == DiagnoseLevel::OPS);
     diag_phase_ = DiagPhase::DECODE;
@@ -2072,6 +2115,7 @@ int32_t QwenEngine::forward_decode_greedy(int32_t token_id, int pos) {
 
 int32_t QwenEngine::forward_decode_sampled(
     int32_t token_id, int pos, const SamplingConfig& sampling, uint64_t& rng_state) {
+    flush_pending_gdn_specla();
     const bool diag_on  = (diagnose_level_ != DiagnoseLevel::OFF);
     const bool ops_diag = (diagnose_level_ == DiagnoseLevel::OPS);
     diag_phase_ = DiagPhase::DECODE;
@@ -2139,6 +2183,7 @@ int32_t QwenEngine::forward_decode_sampled(
 }
 
 std::vector<float> QwenEngine::forward(const std::vector<int32_t>& tokens, int start_pos) {
+    flush_pending_gdn_specla();
     const auto& cfg = weights_.config;
     const int total_m  = static_cast<int>(tokens.size());
     const int chunk_sz = std::min(cfg.chunked_prefill_size, cfg.max_seq_len);
@@ -2363,7 +2408,13 @@ void QwenEngine::run_verify_body(
         }
         {
             ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::LM_HEAD);
-            kernels::linear_forward(ctx_, buf_x_norm_, weights_.lm_head, nullptr, buf_batch_logits_, M);
+            if (gpu_argmax && buf_verify_tokens_ != nullptr) {
+                kernels::linear_argmax_forward(
+                    ctx_, buf_x_norm_, weights_.lm_head, buf_batch_logits_,
+                    M, cfg.vocab_size, buf_argmax_val_, buf_argmax_idx_, buf_verify_tokens_);
+            } else {
+                kernels::linear_forward(ctx_, buf_x_norm_, weights_.lm_head, nullptr, buf_batch_logits_, M);
+            }
         }
     } else {
         {
@@ -2374,19 +2425,13 @@ void QwenEngine::run_verify_body(
         }
         {
             ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::LM_HEAD);
-            kernels::linear_forward(ctx_, buf_x_norm_, weights_.lm_head, nullptr, buf_batch_logits_, M);
-        }
-    }
-
-    if (gpu_argmax && buf_verify_tokens_ != nullptr) {
-        ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::ARGMAX_SAMPLE);
-        for (int m = 0; m < M; ++m) {
-            kernels::argmax_f16(
-                ctx_,
-                buf_batch_logits_ + static_cast<size_t>(m) * cfg.vocab_size,
-                cfg.vocab_size,
-                buf_argmax_val_, buf_argmax_idx_,
-                buf_verify_tokens_ + m);
+            if (gpu_argmax && buf_verify_tokens_ != nullptr) {
+                kernels::linear_argmax_forward(
+                    ctx_, buf_x_norm_, weights_.lm_head, buf_batch_logits_,
+                    M, cfg.vocab_size, buf_argmax_val_, buf_argmax_idx_, buf_verify_tokens_);
+            } else {
+                kernels::linear_forward(ctx_, buf_x_norm_, weights_.lm_head, nullptr, buf_batch_logits_, M);
+            }
         }
     }
 }
@@ -2427,10 +2472,17 @@ std::vector<int32_t> QwenEngine::forward_batch_sampled(
     const bool chain_gdn = use_spec_slots &&
                            (cfg.arch == QwenArch::QWEN4_HYBRID) &&
                            (gdn_pool_.ring_size > 1);
+    if (!chain_gdn) flush_pending_gdn_specla();
     VerifyParams& vp = host_verify_params_;
     vp = VerifyParams{};
-    vp.pos_base       = start_pos;
-    vp.committed_slot = gdn_pool_.committed_slot;
+    vp.pos_base         = start_pos;
+    vp.committed_slot   = gdn_pool_.committed_slot;
+    vp.gdn_commit_count = (chain_gdn && gdn_pool_.use_specla) ? gdn_pool_.pending_commit_count : 0;
+    vp.gdn_specla_bank  = (chain_gdn && gdn_pool_.use_specla) ? gdn_pool_.specla_bank : 0;
+    if (chain_gdn && gdn_pool_.use_specla) {
+        gdn_pool_.specla_bank ^= 1;
+        gdn_pool_.pending_commit_count = 0;
+    }
     for (int m = 0; m < M; ++m) {
         if (chain_gdn) {
             vp.src_slots[m] = (m == 0) ? gdn_pool_.committed_slot : gdn_pool_.spec_slot(static_cast<uint32_t>(m - 1));
@@ -2445,25 +2497,26 @@ std::vector<int32_t> QwenEngine::forward_batch_sampled(
     const uint32_t* dev_src_slots = (cfg.arch == QwenArch::QWEN4_HYBRID) ? dev_verify_params_->src_slots : nullptr;
     const uint32_t* dev_dst_slots = (cfg.arch == QwenArch::QWEN4_HYBRID) ? dev_verify_params_->dst_slots : nullptr;
 
-    if (ops_diag) {
+    if (ops_diag || M < 1 || M > VERIFY_GRAPH_CACHE_MAX) {
         run_verify_body(start_pos, M, &dev_verify_params_->pos_base, dev_src_slots, dev_dst_slots, is_greedy_no_pen);
-    } else if (!verify_graph_tried_ || verify_graph_batch_ != M || verify_graph_argmax_ != is_greedy_no_pen) {
-        verify_graph_.reset();
-        verify_graph_tried_  = true;
-        verify_graph_batch_  = M;
-        verify_graph_argmax_ = is_greedy_no_pen;
-        verify_graph_ok_ = verify_graph_.capture([&]() {
+    } else if (!verify_graph_tried_[M] || verify_graph_argmax_[M] != is_greedy_no_pen) {
+        verify_graphs_[M].reset();
+        verify_graph_tried_[M]  = true;
+        verify_graph_argmax_[M] = is_greedy_no_pen;
+        verify_graph_ok_[M] = verify_graphs_[M].capture([&]() {
             run_verify_body(start_pos, M, &dev_verify_params_->pos_base, dev_src_slots, dev_dst_slots, is_greedy_no_pen);
         });
+        if (verify_graph_ok_[M]) verify_graph_any_ok_ = true;
+        if (diag_on) { diag_report_.mtp_verify_capture_ms += elapsed_ms(t0); t0 = std::chrono::steady_clock::now(); }
         std::cout << "[carbide] VerifyGraphCapture(M=" << M << ", " << (is_greedy_no_pen ? "argmax" : "logits")
-                  << "): " << (verify_graph_ok_ ? "ENABLED (single-submit replay)" : "FALLBACK") << std::endl;
-        if (verify_graph_ok_) {
-            verify_graph_.replay_async();
+                  << "): " << (verify_graph_ok_[M] ? "ENABLED (single-submit replay)" : "FALLBACK") << std::endl;
+        if (verify_graph_ok_[M]) {
+            verify_graphs_[M].replay_async();
         } else {
             run_verify_body(start_pos, M, &dev_verify_params_->pos_base, dev_src_slots, dev_dst_slots, is_greedy_no_pen);
         }
-    } else if (verify_graph_ok_) {
-        verify_graph_.replay_async();
+    } else if (verify_graph_ok_[M]) {
+        verify_graphs_[M].replay_async();
     } else {
         run_verify_body(start_pos, M, &dev_verify_params_->pos_base, dev_src_slots, dev_dst_slots, is_greedy_no_pen);
     }
@@ -2517,10 +2570,17 @@ std::vector<std::vector<float>> QwenEngine::forward_batch_logits(
         const bool chain_gdn = use_spec_slots &&
                                (cfg.arch == QwenArch::QWEN4_HYBRID) &&
                                (gdn_pool_.ring_size > 1);
+        if (!chain_gdn) flush_pending_gdn_specla();
         VerifyParams& vp = host_verify_params_;
         vp = VerifyParams{};
-        vp.pos_base       = start_pos;
-        vp.committed_slot = gdn_pool_.committed_slot;
+        vp.pos_base         = start_pos;
+        vp.committed_slot   = gdn_pool_.committed_slot;
+        vp.gdn_commit_count = (chain_gdn && gdn_pool_.use_specla) ? gdn_pool_.pending_commit_count : 0;
+        vp.gdn_specla_bank  = (chain_gdn && gdn_pool_.use_specla) ? gdn_pool_.specla_bank : 0;
+        if (chain_gdn && gdn_pool_.use_specla) {
+            gdn_pool_.specla_bank ^= 1;
+            gdn_pool_.pending_commit_count = 0;
+        }
         for (int m = 0; m < M; ++m) {
             if (chain_gdn) {
                 vp.src_slots[m] = (m == 0) ? gdn_pool_.committed_slot : gdn_pool_.spec_slot(static_cast<uint32_t>(m - 1));
@@ -2535,21 +2595,25 @@ std::vector<std::vector<float>> QwenEngine::forward_batch_logits(
         const uint32_t* dev_src_slots = (cfg.arch == QwenArch::QWEN4_HYBRID) ? dev_verify_params_->src_slots : nullptr;
         const uint32_t* dev_dst_slots = (cfg.arch == QwenArch::QWEN4_HYBRID) ? dev_verify_params_->dst_slots : nullptr;
 
-        if (!verify_graph_tried_ || verify_graph_batch_ != M || verify_graph_argmax_) {
-            verify_graph_.reset();
-            verify_graph_tried_  = true;
-            verify_graph_batch_  = M;
-            verify_graph_argmax_ = false;
-            verify_graph_ok_ = verify_graph_.capture([&]() {
-                run_verify_body(start_pos, M, &dev_verify_params_->pos_base, dev_src_slots, dev_dst_slots, false);
-            });
-            if (verify_graph_ok_) {
-                verify_graph_.replay_async();
+        if (M >= 1 && M <= VERIFY_GRAPH_CACHE_MAX) {
+            if (!verify_graph_tried_[M] || verify_graph_argmax_[M]) {
+                verify_graphs_[M].reset();
+                verify_graph_tried_[M]  = true;
+                verify_graph_argmax_[M] = false;
+                verify_graph_ok_[M] = verify_graphs_[M].capture([&]() {
+                    run_verify_body(start_pos, M, &dev_verify_params_->pos_base, dev_src_slots, dev_dst_slots, false);
+                });
+                if (verify_graph_ok_[M]) verify_graph_any_ok_ = true;
+                if (verify_graph_ok_[M]) {
+                    verify_graphs_[M].replay_async();
+                } else {
+                    run_verify_body(start_pos, M, &dev_verify_params_->pos_base, dev_src_slots, dev_dst_slots, false);
+                }
+            } else if (verify_graph_ok_[M]) {
+                verify_graphs_[M].replay_async();
             } else {
                 run_verify_body(start_pos, M, &dev_verify_params_->pos_base, dev_src_slots, dev_dst_slots, false);
             }
-        } else if (verify_graph_ok_) {
-            verify_graph_.replay_async();
         } else {
             run_verify_body(start_pos, M, &dev_verify_params_->pos_base, dev_src_slots, dev_dst_slots, false);
         }
@@ -2604,7 +2668,7 @@ std::vector<std::vector<float>> QwenEngine::forward_batch_logits(
     return all_logits;
 }
 
-int32_t QwenEngine::mtp_draft_next(int32_t token_id, int mtp_pos, half_t* h_state_inout) {
+int32_t QwenEngine::mtp_draft_next(int32_t token_id, int mtp_pos, half_t* h_state_inout, float* out_max_prob) {
     const auto& cfg = weights_.config;
     const auto& mtp = weights_.mtp_head;
     const int H = cfg.hidden_size;
@@ -2658,10 +2722,6 @@ int32_t QwenEngine::mtp_draft_next(int32_t token_id, int mtp_pos, half_t* h_stat
                     kernels::qwen4_hc_silu_up_mix(ctx_, buf_hc_xn_, buf_hc_lo_, weights_.output_hc_up, buf_x_norm_, buf_hc_gate_, 1, H, cfg.hc_count, cfg.hc_lowrank);
                 }
             }
-            {
-                ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::LM_HEAD);
-                kernels::linear_forward(ctx_, buf_x_norm_, draft_head, nullptr, buf_logits_, 1);
-            }
         } else if (mtp.has_full_layer && mtp_kv_layer_idx_ >= 0) {
             {
                 ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::MTP_EH_PROJ);
@@ -2675,10 +2735,6 @@ int32_t QwenEngine::mtp_draft_next(int32_t token_id, int mtp_pos, half_t* h_stat
                 ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::OUTPUT_HC);
                 const half_t* out_nw = mtp.output_norm ? mtp.output_norm : weights_.final_norm;
                 kernels::fused_rmsnorm(ctx_, buf_x_, out_nw, buf_x_norm_, nullptr, nullptr, 1, H, cfg.rms_norm_eps, cfg.zero_centered_norm);
-            }
-            {
-                ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::LM_HEAD);
-                kernels::linear_forward(ctx_, buf_x_norm_, draft_head, nullptr, buf_logits_, 1);
             }
         } else {
             {
@@ -2698,14 +2754,13 @@ int32_t QwenEngine::mtp_draft_next(int32_t token_id, int mtp_pos, half_t* h_stat
                 const half_t* out_nw = mtp.output_norm ? mtp.output_norm : weights_.final_norm;
                 kernels::fused_rmsnorm(ctx_, h_state_inout, out_nw, buf_x_norm_, nullptr, nullptr, 1, H, cfg.rms_norm_eps, cfg.zero_centered_norm);
             }
-            {
-                ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::LM_HEAD);
-                kernels::linear_forward(ctx_, buf_x_norm_, draft_head, nullptr, buf_logits_, 1);
-            }
         }
         {
-            ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::ARGMAX_SAMPLE);
-            kernels::argmax_f16(ctx_, buf_logits_, draft_vocab, buf_argmax_val_, buf_argmax_idx_, buf_argmax_out_);
+            ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::LM_HEAD);
+            kernels::linear_argmax_forward(
+                ctx_, buf_x_norm_, draft_head, buf_logits_,
+                1, draft_vocab, buf_argmax_val_, buf_argmax_idx_, buf_argmax_out_,
+                buf_argmax_sum_, buf_draft_conf_);
         }
     };
 
@@ -2722,6 +2777,7 @@ int32_t QwenEngine::mtp_draft_next(int32_t token_id, int mtp_pos, half_t* h_stat
             mtp_draft_graph_ok_ = mtp_draft_graph_.capture([&]() {
                 run_draft_body(mtp_draft_graph_.device_seq_pos_ptr());
             });
+            if (diag_on) { diag_report_.mtp_draft_capture_ms += elapsed_ms(t0); t0 = std::chrono::steady_clock::now(); }
             std::cout << "[carbide] MTPDraftGraphCapture: "
                       << (mtp_draft_graph_ok_ ? "ENABLED (single-submit replay)" : "FALLBACK") << std::endl;
             if (mtp_draft_graph_ok_) {
@@ -2745,6 +2801,11 @@ int32_t QwenEngine::mtp_draft_next(int32_t token_id, int mtp_pos, half_t* h_stat
 
     int32_t best = 0;
     scratch_arena_.copy_to_host(&best, buf_argmax_out_, sizeof(int32_t));
+    if (out_max_prob != nullptr && buf_draft_conf_ != nullptr) {
+        float conf = 1.0f;
+        scratch_arena_.copy_to_host(&conf, buf_draft_conf_, sizeof(float));
+        *out_max_prob = conf;
+    }
     if (diag_on) {
         diag_report_.mtp_draft_d2h_ms += elapsed_ms(t0);
         diag_report_.mtp_draft_calls += 1;
@@ -2903,6 +2964,7 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
     cached_prompt_tokens_  = prompt_tokens;
     cached_prompt_logits_  = logits;
     has_prefix_checkpoint_ = true;
+    flush_pending_gdn_specla();
     gdn_pool_.save_checkpoint(scratch_arena_);
     cached_ple_prev_[0] = ple_prev_tokens_[0];
     cached_ple_prev_[1] = ple_prev_tokens_[1];
@@ -2998,7 +3060,8 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
             }
             int32_t d_tok = cur_tok;
             for (int d = 0; d < k_draft; ++d) {
-                d_tok = mtp_draft_next(d_tok, pos + d, buf_mtp_h_);
+                float draft_conf = 1.0f;
+                d_tok = mtp_draft_next(d_tok, pos + d, buf_mtp_h_, (mtp_conf_threshold_ > 0.0f) ? &draft_conf : nullptr);
                 if (force_mtp_mismatch_) {
                     d_tok = (d_tok + 1 + d) % weights_.config.vocab_size;
                 }
@@ -3008,7 +3071,11 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
                     pf_p0 = pf_p1;
                     pf_p1 = d_tok;
                 }
+                if (mtp_conf_threshold_ > 0.0f && draft_conf < mtp_conf_threshold_) {
+                    break;
+                }
             }
+            k_draft = static_cast<int>(verify_batch.size()) - 1;
             auto t_dr1 = clock::now();
             stats_out.mtp_steps += 1;
             stats_out.mtp_drafted += k_draft;
@@ -3078,6 +3145,9 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
             mtp_kv_seq_len_   = pos;
             if (weights_.config.arch == QwenArch::QWEN4_HYBRID) {
                 gdn_pool_.committed_slot = gdn_pool_.spec_slot(static_cast<uint32_t>(accepted));
+                if (gdn_pool_.use_specla) {
+                    gdn_pool_.pending_commit_count = accepted + 1;
+                }
             }
             // Restore exact committed rolling 2-token PLE history (prevents rejected drafts from corrupting next step!)
             if (ple_table_data_ != nullptr && out.size() >= 2) {
@@ -3099,6 +3169,7 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
             cur_tok = out.back();
             if (tokenizer_.is_bpe() && tokenizer_.is_eos(cur_tok)) break;
         }
+        flush_pending_gdn_specla();
     }
     auto td1 = clock::now();
     stats_out.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
@@ -3106,7 +3177,7 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
 
     if (diag_on) {
         diag_report_.decode_graph_ok    = decode_graph_ok_;
-        diag_report_.verify_graph_ok    = verify_graph_ok_;
+        diag_report_.verify_graph_ok    = verify_graph_any_ok_;
         diag_report_.mtp_draft_graph_ok = mtp_draft_graph_ok_;
         std::cout << diag_report_.format_text(stats_out, estimated_decode_roofline_tok_s()) << std::flush;
     }

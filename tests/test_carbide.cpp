@@ -413,6 +413,36 @@ static void test_diagnose_mode() {
     std::cout << "[PASS] test_diagnose_mode (Level 1 Summary + Level 2 Per-Op + exact token match)\n";
 }
 
+static void test_greedy_m4_vs_m5_parity() {
+    auto cfg = QwenModelConfig::preset_tiny_test(QwenArch::QWEN4_HYBRID, QuantProfile::Q4_K_L);
+    cfg.mtp_depth = 4;
+    QwenEngine engine;
+    CHECK(engine.init_synthetic(cfg, 1234));
+
+    std::vector<int32_t> prompt = {1, 7, 13, 19, 25, 31};
+    GenerationStats st0, st3, st4;
+
+    auto out_m1 = engine.generate_with_stats(prompt, 12, SamplingConfig::greedy(), st0, 0);
+    engine.clear_prefix_cache();
+    auto out_d3 = engine.generate_with_stats(prompt, 12, SamplingConfig::greedy(), st3, 3); // M=4 verify
+    engine.clear_prefix_cache();
+    auto out_d4 = engine.generate_with_stats(prompt, 12, SamplingConfig::greedy(), st4, 4); // M=5 verify
+
+    CHECK(out_d3 == out_m1);
+    CHECK(out_d4 == out_m1);
+
+    // Also verify dynamic MTP confidence cutoff (stops early on low-confidence drafts)
+    engine.clear_prefix_cache();
+    engine.set_mtp_conf_threshold(0.65f);
+    GenerationStats st_dyn;
+    auto out_dyn = engine.generate_with_stats(prompt, 12, SamplingConfig::greedy(), st_dyn, 4);
+    engine.set_mtp_conf_threshold(0.0f);
+    CHECK(out_dyn == out_m1);
+    CHECK(st_dyn.mtp_drafted < st4.mtp_drafted);
+
+    std::cout << "[PASS] test_greedy_m4_vs_m5_parity (M=1 vs M=4 vs M=5 vs dynamic-conf exact match)\n";
+}
+
 int main() {
     test_fp16_and_fp8_roundtrip();
     test_lossless_q4k_q6k_q8_repack_exactness();
@@ -423,6 +453,7 @@ int main() {
     test_qwen4_prefix_reuse_exactness();
     test_gpu_sampled_decode_determinism();
     test_diagnose_mode();
+    test_greedy_m4_vs_m5_parity();
     std::cout << "\nAll Carbide engine tests passed!\n";
     return 0;
 }

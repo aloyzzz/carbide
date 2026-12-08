@@ -962,10 +962,10 @@ void moe_grouped_batched_forward(
         scratch.sorted_pair_idx,
         M * top_k, num_experts);
 
-    // For large prefill chunks (M > 8), unbundle the shared expert from the routed grouped
-    // kernels to eliminate the 32x serial straggler (shared expert has ALL M tokens vs ~8/routed).
-    // Run the shared expert with full 2D-tiled XMX DPAS GEMMs directly into slot [total_pairs..].
-    const bool split_shared_prefill = (M > 8 && table.shared_bundled &&
+    // For M >= 4 (MTP verify & prefill), unbundle the shared expert from the routed grouped
+    // kernels to eliminate the 4x-32x row-count wave-tail straggler (shared expert has ALL M
+    // tokens vs ~1/routed at M=4..5), running it with our 29.5 us 128-GRF SK=8 / 2D DPAS GEMMs.
+    const bool split_shared_prefill = (M >= 4 && table.shared_bundled &&
                                        table.sh_gu_data != nullptr && table.sh_dn_data != nullptr &&
                                        table.gu_format == QuantFormat::W4_B60_SWIGLU_VNNI2_G32 &&
                                        table.group_size == 32);
@@ -1677,6 +1677,69 @@ void argmax_f16(
     });
 }
 
+void linear_argmax_forward(
+    ExecContext& ctx,
+    const half_t* A_in,
+    const PackedWeightMatrix& W,
+    half_t* logits_fallback_scratch,
+    int M, int vocab_size,
+    float*   partial_vals,
+    int32_t* partial_idxs,
+    int32_t* out_ids,
+    float*   partial_sums,
+    float*   out_max_prob) {
+
+    sycl::queue& q    = *ctx.queue;
+    const auto* A_h   = reinterpret_cast<const sycl::half*>(A_in);
+    const auto* Sc_h  = reinterpret_cast<const sycl::half*>(W.scales);
+    const auto* Szp_h = reinterpret_cast<const sycl::half*>(W.szps);
+    const auto* B_h   = reinterpret_cast<const sycl::half*>(W.bias);
+
+    if (W.format == QuantFormat::Q6_K_B60_VNNI2 && M >= 1 && M <= 6 && W.N >= 16384) {
+        launch_qwen_q6k_decode_nosplit_batch_argmax_b60(
+            q, A_h, W.data, W.data_hi, Sc_h, B_h,
+            M, W.N, W.K, vocab_size,
+            partial_vals, partial_idxs, out_ids,
+            partial_sums, out_max_prob);
+        return;
+    }
+    if (W.format == QuantFormat::W4_B60_VNNI2_G32 && M == 1 && W.N >= 16384) {
+        launch_qwen_w4a16_decode_nosplit_argmax_b60<32>(
+            q, A_h, W.data, Sc_h, Szp_h, B_h,
+            W.N, W.K, vocab_size,
+            partial_vals, partial_idxs, out_ids,
+            partial_sums, out_max_prob);
+        return;
+    }
+    if (W.format == QuantFormat::W4_B60_VNNI2_G128 && M == 1 && W.N >= 16384) {
+        launch_qwen_w4a16_decode_nosplit_argmax_b60<128>(
+            q, A_h, W.data, Sc_h, Szp_h, B_h,
+            W.N, W.K, vocab_size,
+            partial_vals, partial_idxs, out_ids,
+            partial_sums, out_max_prob);
+        return;
+    }
+
+    // Fallback for smaller vocab / other formats
+    linear_forward(ctx, A_in, W, nullptr, logits_fallback_scratch, M);
+    for (int m = 0; m < M; ++m) {
+        const half_t* row = logits_fallback_scratch + static_cast<size_t>(m) * W.N;
+        argmax_f16(ctx, row, vocab_size, partial_vals, partial_idxs, out_ids + m);
+    }
+    if (out_max_prob != nullptr && M >= 1) {
+        const auto* lg = reinterpret_cast<const sycl::half*>(logits_fallback_scratch);
+        q.single_task([=]() SYCL_ESIMD_KERNEL {
+            int32_t best_i = out_ids[0];
+            float max_v = static_cast<float>(lg[best_i]);
+            float sum_exp = 0.0f;
+            for (int i = 0; i < vocab_size; ++i) {
+                sum_exp += sycl::exp(static_cast<float>(lg[i]) - max_v);
+            }
+            out_max_prob[0] = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 1.0f;
+        });
+    }
+}
+
 void sample_token_f16(
     ExecContext& ctx,
     const half_t* logits,
@@ -1851,7 +1914,15 @@ void qwen4_gdn_step_full(
     const uint32_t* src_slots,
     const uint32_t* dst_slots,
     size_t state_slot_stride,
-    size_t conv_slot_stride) {
+    size_t conv_slot_stride,
+    int qkv_stride,
+    int z_stride,
+    float* specla_k,
+    float* specla_delta,
+    float* specla_dec,
+    const int32_t* dev_specla_commit_count,
+    const int32_t* dev_specla_bank,
+    size_t specla_k_bank_stride) {
 
     sycl::queue& q = *ctx.queue;
     const auto* qkv_h = reinterpret_cast<const sycl::half*>(qkv_in);
@@ -1866,17 +1937,248 @@ void qwen4_gdn_step_full(
     const int qk_d  = h_k * D;
     const int v_d   = h_v * D;
     const int C     = 2 * qk_d + v_d;
+    const int eff_qkv_stride = (qkv_stride > 0) ? qkv_stride : C;
+    const int eff_z_stride   = (z_stride > 0)   ? z_stride   : v_d;
     const int hist  = d_conv - 1;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(D));
     const size_t s_stride = state_slot_stride ? state_slot_stride : (static_cast<size_t>(h_v) * D * D);
     const size_t c_stride = conv_slot_stride  ? conv_slot_stride  : (static_cast<size_t>(C) * std::max(1, hist));
-    const bool use_slots = (src_slots != nullptr && dst_slots != nullptr);
+    const bool use_slots  = (src_slots != nullptr && dst_slots != nullptr);
+    const bool use_specla = (use_slots && specla_k != nullptr && specla_delta != nullptr && specla_dec != nullptr &&
+                             dev_specla_commit_count != nullptr && dev_specla_bank != nullptr && specla_k_bank_stride > 0);
+
+    // Multi-token register-resident fast path for D==128, d_conv==4 (M=2..16 verify or chunked prefill):
+    // Holds all 4 rows of S (32 GRFs/thread) in Xe2 registers across all M tokens + SpecLA deferred commit!
+    if (D == 128 && d_conv == 4 && M > 1 && M <= 16 && (use_specla || !use_slots)) {
+        const int total_heads = 2 * h_k + h_v;
+
+        // Stage 1: Single launch for all M tokens — Conv1d(4-tap) + SiLU + Per-Head L2-Norm(Q, K)
+        q.parallel_for(sycl::range<1>(total_heads), [=](sycl::item<1> idx) SYCL_ESIMD_KERNEL {
+            const int head = static_cast<int>(idx.get_id(0));
+            const int base = head * 128;
+            const float* init_cs = use_slots ? (conv_state + static_cast<size_t>(src_slots[0]) * c_stride) : conv_state;
+
+            simd<float, 128> cs0, cs1, cs2;
+            #pragma unroll
+            for (int ch = 0; ch < 128; ch += 16) {
+                const int c = base + ch;
+                cs0.select<16, 1>(ch) = block_load<float, 16>(init_cs + c);
+                cs1.select<16, 1>(ch) = block_load<float, 16>(init_cs + static_cast<size_t>(C) + c);
+                cs2.select<16, 1>(ch) = block_load<float, 16>(init_cs + static_cast<size_t>(2 * C) + c);
+            }
+
+            for (int m = 0; m < M; ++m) {
+                const sycl::half* qkv_m = qkv_h + static_cast<size_t>(m) * eff_qkv_stride;
+                float* dst_cs = use_slots ? (conv_state + static_cast<size_t>(dst_slots[m]) * c_stride) : conv_state;
+                float* tmp_m  = conv_tmp + static_cast<size_t>(m) * C;
+
+                simd<float, 128> y_head;
+                float sum_sq = 0.0f;
+                #pragma unroll
+                for (int ch = 0; ch < 128; ch += 16) {
+                    const int c = base + ch;
+                    simd<float, 16> x_new = block_load<sycl::half, 16>(qkv_m + c);
+                    simd<float, 64> w64   = block_load<float, 64>(conv_w + static_cast<size_t>(c) * 4);
+                    simd<float, 16> w0    = w64.select<16, 4>(0);
+                    simd<float, 16> w1    = w64.select<16, 4>(1);
+                    simd<float, 16> w2    = w64.select<16, 4>(2);
+                    simd<float, 16> w3    = w64.select<16, 4>(3);
+
+                    simd<float, 16> c0 = cs0.select<16, 1>(ch);
+                    simd<float, 16> c1 = cs1.select<16, 1>(ch);
+                    simd<float, 16> c2 = cs2.select<16, 1>(ch);
+                    simd<float, 16> acc = c0 * w0 + c1 * w1 + c2 * w2 + x_new * w3;
+
+                    cs0.select<16, 1>(ch) = c1;
+                    cs1.select<16, 1>(ch) = c2;
+                    cs2.select<16, 1>(ch) = x_new;
+
+                    if (use_slots || m == M - 1) {
+                        block_store<float, 16>(dst_cs + c, c1);
+                        block_store<float, 16>(dst_cs + static_cast<size_t>(C) + c, c2);
+                        block_store<float, 16>(dst_cs + static_cast<size_t>(2 * C) + c, x_new);
+                    }
+
+                    simd<float, 16> y = acc / (1.0f + sycl::ext::intel::esimd::exp(-acc));
+                    y_head.select<16, 1>(ch) = y;
+                    if (head < 2 * h_k) {
+                        sum_sq += sycl::ext::intel::esimd::reduce<float>(y * y, std::plus<>{});
+                    }
+                }
+
+                if (head < 2 * h_k) {
+                    float inv = 1.0f / sycl::sqrt(sum_sq + eps);
+                    if (head < h_k) inv *= q_scale;
+                    #pragma unroll
+                    for (int ch = 0; ch < 128; ch += 16) {
+                        block_store<float, 16>(tmp_m + base + ch, y_head.select<16, 1>(ch) * inv);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int ch = 0; ch < 128; ch += 16) {
+                        block_store<float, 16>(tmp_m + base + ch, y_head.select<16, 1>(ch));
+                    }
+                }
+            }
+        });
+
+        // Stage 2: Single launch for all M tokens — S resident in 32 GRFs/thread + SpecLA deferred commit
+        sycl::nd_range<1> ndr(static_cast<size_t>(h_v) * 32, 32);
+        q.parallel_for(ndr, [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+            constexpr int ROWS = 4; // 128 / 32
+            slm_init<256>();
+
+            const int h      = static_cast<int>(item.get_group(0));
+            const int tid    = static_cast<int>(item.get_local_id(0));
+            const int kh     = h % h_k;
+            const int r_base = tid * ROWS;
+
+            simd<float, ROWS> nw_rows = block_load<float, ROWS>(ssm_norm + r_base);
+            float* S_h = state_s + static_cast<size_t>(h) * 128 * 128;
+
+            // 1. Load 4 rows of S ONCE from GDDR6 into 32 GRFs
+            simd<float, 128> sv0, sv1, sv2, sv3;
+            #pragma unroll
+            for (int c = 0; c < 128; c += 16) {
+                sv0.select<16, 1>(c) = block_load<float, 16>(S_h + static_cast<size_t>(r_base + 0) * 128 + c);
+                sv1.select<16, 1>(c) = block_load<float, 16>(S_h + static_cast<size_t>(r_base + 1) * 128 + c);
+                sv2.select<16, 1>(c) = block_load<float, 16>(S_h + static_cast<size_t>(r_base + 2) * 128 + c);
+                sv3.select<16, 1>(c) = block_load<float, 16>(S_h + static_cast<size_t>(r_base + 3) * 128 + c);
+            }
+
+            int write_bank = 0;
+            if (use_specla) {
+                const int commit_cnt = dev_specla_commit_count[0];
+                write_bank = dev_specla_bank[0] & 1;
+                const int read_bank = 1 - write_bank;
+                if (commit_cnt > 0) {
+                    const float* k_rbank = specla_k + static_cast<size_t>(read_bank) * specla_k_bank_stride;
+                    for (int p = 0; p < commit_cnt; ++p) {
+                        const float p_dec = specla_dec[static_cast<size_t>(p) * h_v + h];
+                        simd<float, ROWS> p_d = block_load<float, ROWS>(
+                            specla_delta + (static_cast<size_t>(p) * h_v + h) * 128 + r_base);
+                        simd<float, 128> p_k;
+                        const float* pk_ptr = k_rbank + (static_cast<size_t>(p) * h_k + kh) * 128;
+                        #pragma unroll
+                        for (int c = 0; c < 128; c += 16) {
+                            p_k.select<16, 1>(c) = block_load<float, 16>(pk_ptr + c);
+                        }
+                        sv0 = sv0 * p_dec + p_d[0] * p_k;
+                        sv1 = sv1 * p_dec + p_d[1] * p_k;
+                        sv2 = sv2 * p_dec + p_d[2] * p_k;
+                        sv3 = sv3 * p_dec + p_d[3] * p_k;
+                    }
+                    // Write newly committed durable S ONCE back to GDDR6
+                    #pragma unroll
+                    for (int c = 0; c < 128; c += 16) {
+                        block_store<float, 16>(S_h + static_cast<size_t>(r_base + 0) * 128 + c, sv0.select<16, 1>(c));
+                        block_store<float, 16>(S_h + static_cast<size_t>(r_base + 1) * 128 + c, sv1.select<16, 1>(c));
+                        block_store<float, 16>(S_h + static_cast<size_t>(r_base + 2) * 128 + c, sv2.select<16, 1>(c));
+                        block_store<float, 16>(S_h + static_cast<size_t>(r_base + 3) * 128 + c, sv3.select<16, 1>(c));
+                    }
+                }
+            }
+
+            float* k_wbank = use_specla ? (specla_k + static_cast<size_t>(write_bank) * specla_k_bank_stride) : nullptr;
+
+            // 2. Run all M tokens purely in registers (zero S GDDR6 traffic per token!)
+            for (int m = 0; m < M; ++m) {
+                const sycl::half* z_m   = z_h   + static_cast<size_t>(m) * eff_z_stride;
+                const sycl::half* al_m  = al_h  + static_cast<size_t>(m) * h_v;
+                const sycl::half* be_m  = be_h  + static_cast<size_t>(m) * h_v;
+                sycl::half*       out_m = out_h + static_cast<size_t>(m) * v_d;
+                const float*      tmp_m = conv_tmp + static_cast<size_t>(m) * C;
+
+                float a_in = static_cast<float>(al_m[h]) + dt_bias[h];
+                float sp   = (a_in > 20.0f) ? a_in : sycl::log(1.0f + sycl::exp(a_in));
+                float dec  = sycl::exp(sp * ssm_a[h]);
+                float beta = 1.0f / (1.0f + sycl::exp(-static_cast<float>(be_m[h])));
+
+                const float* q_ptr = tmp_m + static_cast<size_t>(kh) * 128;
+                const float* k_ptr = tmp_m + static_cast<size_t>(qk_d + kh * 128);
+                simd<float, 128> q_vec, k_vec;
+                #pragma unroll
+                for (int c = 0; c < 128; c += 16) {
+                    q_vec.select<16, 1>(c) = block_load<float, 16>(q_ptr + c);
+                    k_vec.select<16, 1>(c) = block_load<float, 16>(k_ptr + c);
+                }
+
+                simd<float, ROWS> v_rows = block_load<float, ROWS>(tmp_m + static_cast<size_t>(2 * qk_d) + static_cast<size_t>(h) * 128 + r_base);
+                simd<float, ROWS> z_rows = block_load<sycl::half, ROWS>(z_m + static_cast<size_t>(h) * 128 + r_base);
+                simd<float, ROWS> d_rows, out_rows;
+
+                sv0 *= dec;
+                float d0 = (v_rows[0] - sycl::ext::intel::esimd::reduce<float>(sv0 * k_vec, std::plus<>{})) * beta;
+                sv0 += d0 * k_vec;
+                out_rows[0] = sycl::ext::intel::esimd::reduce<float>(sv0 * q_vec, std::plus<>{});
+                d_rows[0] = d0;
+
+                sv1 *= dec;
+                float d1 = (v_rows[1] - sycl::ext::intel::esimd::reduce<float>(sv1 * k_vec, std::plus<>{})) * beta;
+                sv1 += d1 * k_vec;
+                out_rows[1] = sycl::ext::intel::esimd::reduce<float>(sv1 * q_vec, std::plus<>{});
+                d_rows[1] = d1;
+
+                sv2 *= dec;
+                float d2 = (v_rows[2] - sycl::ext::intel::esimd::reduce<float>(sv2 * k_vec, std::plus<>{})) * beta;
+                sv2 += d2 * k_vec;
+                out_rows[2] = sycl::ext::intel::esimd::reduce<float>(sv2 * q_vec, std::plus<>{});
+                d_rows[2] = d2;
+
+                sv3 *= dec;
+                float d3 = (v_rows[3] - sycl::ext::intel::esimd::reduce<float>(sv3 * k_vec, std::plus<>{})) * beta;
+                sv3 += d3 * k_vec;
+                out_rows[3] = sycl::ext::intel::esimd::reduce<float>(sv3 * q_vec, std::plus<>{});
+                d_rows[3] = d3;
+
+                if (use_specla) {
+                    block_store<float, ROWS>(specla_delta + (static_cast<size_t>(m) * h_v + h) * 128 + r_base, d_rows);
+                    if (tid == 0) {
+                        specla_dec[static_cast<size_t>(m) * h_v + h] = dec;
+                        if (h < h_k) {
+                            float* dst_k = k_wbank + (static_cast<size_t>(m) * h_k + kh) * 128;
+                            #pragma unroll
+                            for (int c = 0; c < 128; c += 16) {
+                                block_store<float, 16>(dst_k + c, k_vec.select<16, 1>(c));
+                            }
+                        }
+                    }
+                }
+
+                float local_sq = sycl::ext::intel::esimd::reduce<float>(out_rows * out_rows, std::plus<>{});
+                slm_scatter<float, 1>(simd<uint32_t, 1>(tid * sizeof(float)), simd<float, 1>(local_sq));
+                barrier();
+
+                simd<float, 32> all_sq = slm_block_load<float, 32>(0);
+                float total_sq = sycl::ext::intel::esimd::reduce<float>(all_sq, std::plus<>{});
+                float inv_rms  = 1.0f / sycl::sqrt(total_sq / 128.0f + eps);
+
+                simd<float, ROWS> zg = 1.0f / (1.0f + sycl::ext::intel::esimd::exp(-z_rows));
+                block_store<sycl::half, ROWS>(
+                    out_m + static_cast<size_t>(h) * 128 + r_base,
+                    simd<sycl::half, ROWS>(out_rows * inv_rms * nw_rows * zg));
+                barrier();
+            }
+
+            // 3. For non-speculative prefill chunks, store final S ONCE back to GDDR6
+            if (!use_slots) {
+                #pragma unroll
+                for (int c = 0; c < 128; c += 16) {
+                    block_store<float, 16>(S_h + static_cast<size_t>(r_base + 0) * 128 + c, sv0.select<16, 1>(c));
+                    block_store<float, 16>(S_h + static_cast<size_t>(r_base + 1) * 128 + c, sv1.select<16, 1>(c));
+                    block_store<float, 16>(S_h + static_cast<size_t>(r_base + 2) * 128 + c, sv2.select<16, 1>(c));
+                    block_store<float, 16>(S_h + static_cast<size_t>(r_base + 3) * 128 + c, sv3.select<16, 1>(c));
+                }
+            }
+        });
+        return;
+    }
 
     if (D == 128 && d_conv == 4) {
         const int total_heads = 2 * h_k + h_v;
         for (int m = 0; m < M; ++m) {
-            const sycl::half* qkv_m = qkv_h + static_cast<size_t>(m) * C;
-            const sycl::half* z_m   = z_h   + static_cast<size_t>(m) * v_d;
+            const sycl::half* qkv_m = qkv_h + static_cast<size_t>(m) * eff_qkv_stride;
+            const sycl::half* z_m   = z_h   + static_cast<size_t>(m) * eff_z_stride;
             const sycl::half* al_m  = al_h  + static_cast<size_t>(m) * h_v;
             const sycl::half* be_m  = be_h  + static_cast<size_t>(m) * h_v;
             sycl::half*       out_m = out_h + static_cast<size_t>(m) * v_d;
@@ -2008,8 +2310,8 @@ void qwen4_gdn_step_full(
     }
 
     for (int m = 0; m < M; ++m) {
-        const sycl::half* qkv_m = qkv_h + static_cast<size_t>(m) * C;
-        const sycl::half* z_m   = z_h   + static_cast<size_t>(m) * v_d;
+        const sycl::half* qkv_m = qkv_h + static_cast<size_t>(m) * eff_qkv_stride;
+        const sycl::half* z_m   = z_h   + static_cast<size_t>(m) * eff_z_stride;
         const sycl::half* al_m  = al_h  + static_cast<size_t>(m) * h_v;
         const sycl::half* be_m  = be_h  + static_cast<size_t>(m) * h_v;
         sycl::half*       out_m = out_h + static_cast<size_t>(m) * v_d;
@@ -2095,6 +2397,66 @@ void qwen4_gdn_step_full(
             });
         });
     }
+}
+
+void qwen4_gdn_specla_commit(
+    ExecContext& ctx,
+    float* state_s,
+    const float* specla_k,
+    const float* specla_delta,
+    const float* specla_dec,
+    int commit_count,
+    int read_bank,
+    size_t specla_k_bank_stride,
+    int num_k_heads, int num_v_heads, int head_dim) {
+    if (commit_count <= 0 || head_dim != 128) return;
+    sycl::queue& q = *ctx.queue;
+    const int h_k = num_k_heads;
+    const int h_v = num_v_heads;
+    const float* k_rbank = specla_k + static_cast<size_t>(read_bank & 1) * specla_k_bank_stride;
+
+    sycl::nd_range<1> ndr(static_cast<size_t>(h_v) * 32, 32);
+    q.parallel_for(ndr, [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        constexpr int ROWS = 4;
+        const int h      = static_cast<int>(item.get_group(0));
+        const int tid    = static_cast<int>(item.get_local_id(0));
+        const int kh     = h % h_k;
+        const int r_base = tid * ROWS;
+        float* S_h = state_s + static_cast<size_t>(h) * 128 * 128;
+
+        simd<float, 128> sv0, sv1, sv2, sv3;
+        #pragma unroll
+        for (int c = 0; c < 128; c += 16) {
+            sv0.select<16, 1>(c) = block_load<float, 16>(S_h + static_cast<size_t>(r_base + 0) * 128 + c);
+            sv1.select<16, 1>(c) = block_load<float, 16>(S_h + static_cast<size_t>(r_base + 1) * 128 + c);
+            sv2.select<16, 1>(c) = block_load<float, 16>(S_h + static_cast<size_t>(r_base + 2) * 128 + c);
+            sv3.select<16, 1>(c) = block_load<float, 16>(S_h + static_cast<size_t>(r_base + 3) * 128 + c);
+        }
+
+        for (int p = 0; p < commit_count; ++p) {
+            const float p_dec = specla_dec[static_cast<size_t>(p) * h_v + h];
+            simd<float, ROWS> p_d = block_load<float, ROWS>(
+                specla_delta + (static_cast<size_t>(p) * h_v + h) * 128 + r_base);
+            simd<float, 128> p_k;
+            const float* pk_ptr = k_rbank + (static_cast<size_t>(p) * h_k + kh) * 128;
+            #pragma unroll
+            for (int c = 0; c < 128; c += 16) {
+                p_k.select<16, 1>(c) = block_load<float, 16>(pk_ptr + c);
+            }
+            sv0 = sv0 * p_dec + p_d[0] * p_k;
+            sv1 = sv1 * p_dec + p_d[1] * p_k;
+            sv2 = sv2 * p_dec + p_d[2] * p_k;
+            sv3 = sv3 * p_dec + p_d[3] * p_k;
+        }
+
+        #pragma unroll
+        for (int c = 0; c < 128; c += 16) {
+            block_store<float, 16>(S_h + static_cast<size_t>(r_base + 0) * 128 + c, sv0.select<16, 1>(c));
+            block_store<float, 16>(S_h + static_cast<size_t>(r_base + 1) * 128 + c, sv1.select<16, 1>(c));
+            block_store<float, 16>(S_h + static_cast<size_t>(r_base + 2) * 128 + c, sv2.select<16, 1>(c));
+            block_store<float, 16>(S_h + static_cast<size_t>(r_base + 3) * 128 + c, sv3.select<16, 1>(c));
+        }
+    });
 }
 
 // ============================================================================

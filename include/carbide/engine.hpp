@@ -92,6 +92,9 @@ public:
 
     // Testing hook: force draft token mismatches on every speculative round to stress rollback
     void set_force_mtp_mismatch(bool force) { force_mtp_mismatch_ = force; }
+    // Dynamic MTP confidence cutoff: stop drafting early when max_prob < threshold (0.0 = disabled)
+    void set_mtp_conf_threshold(float thresh) { mtp_conf_threshold_ = thresh; }
+    float mtp_conf_threshold() const { return mtp_conf_threshold_; }
     bool mtp_enabled() const { return weights_.mtp_head.enabled; }
 
     // Two-level performance diagnosis mode (OFF, SUMMARY=graph-preserving, OPS=GPU-synced per-op)
@@ -162,7 +165,8 @@ private:
     int32_t forward_decode_greedy(int32_t token_id, int pos);
     int32_t forward_decode_sampled(int32_t token_id, int pos, const SamplingConfig& sampling, uint64_t& rng_state);
     void lookup_embeddings_to_device(const int32_t* tokens, int M, half_t* dst_device);
-    int32_t mtp_draft_next(int32_t token_id, int mtp_pos, half_t* h_state_inout);
+    int32_t mtp_draft_next(int32_t token_id, int mtp_pos, half_t* h_state_inout, float* out_max_prob = nullptr);
+    void flush_pending_gdn_specla();
 
 #ifdef CARBIDE_USE_SYCL
     std::unique_ptr<sycl::queue> owned_queue_;
@@ -174,7 +178,8 @@ private:
     PagedKVCache kv_cache_;
     GDNStatePool gdn_pool_;
     DecodeGraphCapture decode_graph_;
-    DecodeGraphCapture verify_graph_;
+    static constexpr int VERIFY_GRAPH_CACHE_MAX = 8; // independent captured graphs for M=1..8
+    std::array<DecodeGraphCapture, VERIFY_GRAPH_CACHE_MAX + 1> verify_graphs_;
     DecodeGraphCapture mtp_draft_graph_;
     MoEBatchedScratch  moe_batched_scratch_;
     VerifyParams       host_verify_params_{};
@@ -226,10 +231,12 @@ private:
     half_t*  buf_mtp_eh_       = nullptr; // [2 * H] concat [norm(emb), norm(h)]
     half_t*  buf_mtp_tmp_      = nullptr; // [H]
     half_t*  buf_batch_logits_ = nullptr; // [MAX_VERIFY_SPEC, vocab_size]
-    // GPU Argmax scratchpads (reads back only 4 bytes per greedy decode step!)
-    float*   buf_argmax_val_    = nullptr; // [256] partial max values
-    int32_t* buf_argmax_idx_    = nullptr; // [256] partial max indices
+    // GPU Argmax scratchpads (reads back only 4-8 bytes per greedy decode/draft step!)
+    float*   buf_argmax_val_    = nullptr; // [MAX_VERIFY_SPEC * 2048] partial max values
+    int32_t* buf_argmax_idx_    = nullptr; // [MAX_VERIFY_SPEC * 2048] partial max indices
+    float*   buf_argmax_sum_    = nullptr; // [2048] partial exp sums for max_prob confidence
     int32_t* buf_argmax_out_    = nullptr; // [1] final winning token id
+    float*   buf_draft_conf_    = nullptr; // [1] draft max_prob confidence scalar
     int32_t* buf_verify_tokens_ = nullptr; // [MAX_VERIFY_SPEC] GPU-sampled verify token ids
     uint8_t* buf_seen_tokens_   = nullptr; // [vocab_size] GPU presence-penalty seen-token mask
     int32_t* buf_seen_tok_tmp_  = nullptr; // [max_chunk] device staging for mark_seen_tokens
@@ -260,13 +267,14 @@ private:
     bool decode_graph_tried_  = false;
     bool decode_graph_ok_     = false;
     int  decode_graph_mode_   = 0; // 0=none, 1=logits, 2=greedy_argmax, 3=gpu_sampled
-    int  verify_graph_batch_     = 0;
-    bool verify_graph_tried_     = false;
-    bool verify_graph_ok_        = false;
-    bool verify_graph_argmax_    = false;
+    std::array<bool, VERIFY_GRAPH_CACHE_MAX + 1> verify_graph_tried_{};
+    std::array<bool, VERIFY_GRAPH_CACHE_MAX + 1> verify_graph_ok_{};
+    std::array<bool, VERIFY_GRAPH_CACHE_MAX + 1> verify_graph_argmax_{};
+    bool verify_graph_any_ok_    = false;
     bool mtp_draft_graph_tried_  = false;
     bool mtp_draft_graph_ok_     = false;
-    bool force_mtp_mismatch_  = false;
+    bool force_mtp_mismatch_     = false;
+    float mtp_conf_threshold_    = 0.0f;
 
     DiagnoseLevel  diagnose_level_ = DiagnoseLevel::OFF;
     DiagPhase      diag_phase_     = DiagPhase::PREFILL;

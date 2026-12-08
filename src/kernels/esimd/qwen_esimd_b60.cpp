@@ -1209,6 +1209,80 @@ void launch_moe_grouped_swiglu_b60(
             const sycl::half* Szp  = gu_szp_ptrs[expert_id];
 
             const int rem = esimd_min(RC_SM, count);
+            const int g_per = (g_tiles + SK - 1) / SK;
+            const int g_beg = sk * g_per;
+            const int g_end = esimd_min(g_tiles, g_beg + g_per);
+
+            // Zero-divergence 1-row Split-K FMA fast path (uniform across entire WG!).
+            // At M=4..5 with 256 experts, ~90-95% of active buckets have count == 1;
+            // avoids 4x wasted DPAS rows, VNNI unpack expansion, and 4x SLM traffic.
+            if (count == 1) {
+                const int tok_idx = is_shared ? 0 : (sorted_pair_idx[start] / top_k);
+                const sycl::half* row0 = x_norm + static_cast<size_t>(tok_idx) * hidden_size;
+                simd<float, TILE_N> gate_1(0.0f);
+                simd<float, TILE_N> up_1(0.0f);
+
+                for (int g = g_beg; g < g_end; ++g) {
+                    const size_t meta_off = (static_cast<size_t>(n_tile) * g_tiles + g) * 32;
+                    simd<sycl::half, 32> sc_pair  = load_stream<sycl::half, 32, 64>(Sc  + meta_off);
+                    simd<sycl::half, 32> szp_pair = load_stream<sycl::half, 32, 64>(Szp + meta_off);
+
+                    simd<float, 16> sc_g  = sc_pair.select<16, 1>(0);
+                    simd<float, 16> sc_u  = sc_pair.select<16, 1>(16);
+                    simd<float, 16> szp_g = szp_pair.select<16, 1>(0);
+                    simd<float, 16> szp_u = szp_pair.select<16, 1>(16);
+
+                    simd<float, 16> g_q(0.0f), u_q(0.0f);
+                    float x_sum = 0.0f;
+
+                    #pragma unroll
+                    for (int kt_in_g = 0; kt_in_g < TILES_PER_G; ++kt_in_g) {
+                        const int kt    = g * TILES_PER_G + kt_in_g;
+                        const int k_off = kt * K_STEP_FP16;
+                        simd<float, 16> x_vec = load_cached<sycl::half, 16, 32>(row0 + k_off);
+                        x_sum += sycl::ext::intel::esimd::reduce<float>(x_vec, std::plus<>{});
+
+                        simd<uint8_t, 256> raw_gu = load_stream<uint8_t, 256, 64>(
+                            W_gu + (static_cast<size_t>(n_tile) * k_tiles + kt) * 256);
+
+                        #pragma unroll
+                        for (int d = 0; d < 8; ++d) {
+                            float xe = x_vec[2 * d];
+                            float xo = x_vec[2 * d + 1];
+                            simd<uint8_t, 16> pg = raw_gu.select<16, 1>(d * 16);
+                            simd<uint8_t, 16> pu = raw_gu.select<16, 1>(128 + d * 16);
+                            g_q += xe * simd<float, 16>(pg & 0x0F) + xo * simd<float, 16>(pg >> 4);
+                            u_q += xe * simd<float, 16>(pu & 0x0F) + xo * simd<float, 16>(pu >> 4);
+                        }
+                    }
+                    gate_1 += g_q * sc_g + x_sum * szp_g;
+                    up_1   += u_q * sc_u + x_sum * szp_u;
+                }
+
+                const uint32_t slm_g = static_cast<uint32_t>(sk * TILE_N) * sizeof(float);
+                const uint32_t slm_u = HALF_SLM + slm_g;
+                slm_block_store<float, TILE_N>(slm_g, gate_1);
+                slm_block_store<float, TILE_N>(slm_u, up_1);
+                fence<fence_mask::local_barrier>();
+                barrier();
+
+                if (sk == 0) {
+                    simd<float, TILE_N> gv = gate_1;
+                    simd<float, TILE_N> uv = up_1;
+                    #pragma unroll
+                    for (int s = 1; s < SK; ++s) {
+                        uint32_t off = static_cast<uint32_t>(s * TILE_N) * sizeof(float);
+                        gv += slm_block_load<float, TILE_N>(off);
+                        uv += slm_block_load<float, TILE_N>(HALF_SLM + off);
+                    }
+                    simd<float, TILE_N> out = (gv / (1.0f + exp(-gv))) * uv;
+                    sycl::half* dst = inter_buf +
+                        static_cast<size_t>(start) * ffn_dim + n_tile * TILE_N;
+                    block_store<sycl::half, TILE_N>(dst, simd<sycl::half, TILE_N>(out));
+                }
+                return;
+            }
+
             const sycl::half* row_ptrs[RC_SM];
             #pragma unroll
             for (int r = 0; r < RC_SM; ++r) {
@@ -1219,10 +1293,6 @@ void launch_moe_grouped_swiglu_b60(
                     row_ptrs[r] = x_norm;
                 }
             }
-
-            const int g_per = (g_tiles + SK - 1) / SK;
-            const int g_beg = sk * g_per;
-            const int g_end = esimd_min(g_tiles, g_beg + g_per);
 
             simd<float, RC_SM * TILE_N> gate_acc(0.0f);
             simd<float, RC_SM * TILE_N> up_acc(0.0f);
@@ -1465,6 +1535,71 @@ void launch_moe_grouped_down_w4_b60(
             const int g_per = (g_tiles + SK - 1) / SK;
             const int g_beg = sk * g_per;
             const int g_end = esimd_min(g_tiles, g_beg + g_per);
+
+            // Zero-divergence 1-row Split-K FMA fast path (uniform across entire WG!)
+            if (count == 1) {
+                const sycl::half* inter_row = inter_buf + static_cast<size_t>(start) * ffn_dim;
+                simd<float, 16> a0(0.0f), a1(0.0f);
+
+                for (int g = g_beg; g < g_end; ++g) {
+                    const size_t m0 = (static_cast<size_t>(n0_tile) * g_tiles + g) * 16;
+                    const size_t m1 = (static_cast<size_t>(n1_tile) * g_tiles + g) * 16;
+                    simd<float, 16> sc0  = load_stream<sycl::half, 16, 32>(Sc  + m0);
+                    simd<float, 16> szp0 = load_stream<sycl::half, 16, 32>(Szp + m0);
+                    simd<float, 16> sc1  = load_stream<sycl::half, 16, 32>(Sc  + m1);
+                    simd<float, 16> szp1 = load_stream<sycl::half, 16, 32>(Szp + m1);
+
+                    simd<float, 16> q0(0.0f), q1(0.0f);
+                    float x_sum = 0.0f;
+
+                    #pragma unroll
+                    for (int kt_in_g = 0; kt_in_g < TILES_PER_G; ++kt_in_g) {
+                        const int kt    = g * TILES_PER_G + kt_in_g;
+                        const int k_off = kt * K_STEP_FP16;
+                        simd<float, 16> x_vec = load_cached<sycl::half, 16, 32>(inter_row + k_off);
+                        x_sum += sycl::ext::intel::esimd::reduce<float>(x_vec, std::plus<>{});
+
+                        simd<uint8_t, 128> raw0 = load_stream<uint8_t, 128, 64>(
+                            W_dn + (static_cast<size_t>(n0_tile) * k_tiles + kt) * 128);
+                        simd<uint8_t, 128> raw1 = load_stream<uint8_t, 128, 64>(
+                            W_dn + (static_cast<size_t>(n1_tile) * k_tiles + kt) * 128);
+
+                        #pragma unroll
+                        for (int d = 0; d < 8; ++d) {
+                            float xe = x_vec[2 * d];
+                            float xo = x_vec[2 * d + 1];
+                            simd<uint8_t, 16> p0 = raw0.select<16, 1>(d * 16);
+                            simd<uint8_t, 16> p1 = raw1.select<16, 1>(d * 16);
+                            q0 += xe * simd<float, 16>(p0 & 0x0F) + xo * simd<float, 16>(p0 >> 4);
+                            q1 += xe * simd<float, 16>(p1 & 0x0F) + xo * simd<float, 16>(p1 >> 4);
+                        }
+                    }
+                    a0 += q0 * sc0 + x_sum * szp0;
+                    a1 += q1 * sc1 + x_sum * szp1;
+                }
+
+                const uint32_t slm0 = static_cast<uint32_t>(sk * 16) * sizeof(float);
+                const uint32_t slm1 = HALF_SLM + slm0;
+                slm_block_store<float, 16>(slm0, a0);
+                slm_block_store<float, 16>(slm1, a1);
+                fence<fence_mask::local_barrier>();
+                barrier();
+
+                if (sk == 0) {
+                    simd<float, 16> v0 = a0, v1 = a1;
+                    #pragma unroll
+                    for (int s = 1; s < SK; ++s) {
+                        uint32_t off = static_cast<uint32_t>(s * 16) * sizeof(float);
+                        v0 += slm_block_load<float, 16>(off);
+                        v1 += slm_block_load<float, 16>(HALF_SLM + off);
+                    }
+                    int pair_idx = is_shared ? total_pairs : sorted_pair_idx[start];
+                    sycl::half* dst = pair_out + static_cast<size_t>(pair_idx) * hidden_size;
+                    block_store<sycl::half, 16>(dst + n0_tile * 16, simd<sycl::half, 16>(v0));
+                    block_store<sycl::half, 16>(dst + n1_tile * 16, simd<sycl::half, 16>(v1));
+                }
+                return;
+            }
 
             simd<float, RC_SM * 16> acc0(0.0f);
             simd<float, RC_SM * 16> acc1(0.0f);
@@ -1728,35 +1863,37 @@ void launch_moe_reduce_pairs_b60(
     sycl::half* x_res_inout,
     int32_t M, int32_t top_k, bool include_shared, bool shared_gated, int32_t hidden_size, bool add_residual) {
 
-    const int chunks = hidden_size / 16;
+    const int chunks = hidden_size / 32;
     const int total_pairs = M * top_k;
     const int w_stride = shared_gated ? (top_k + 1) : top_k;
+    sycl_exp::properties props_128grf{intel_exp::grf_size<128>};
 
     q.parallel_for(
         sycl::range<2>(static_cast<size_t>(M), static_cast<size_t>(chunks)),
+        props_128grf,
         [=](sycl::item<2> idx) SYCL_ESIMD_KERNEL {
             const int m = static_cast<int>(idx.get_id(0));
             const int c = static_cast<int>(idx.get_id(1));
-            const int h_off = c * 16;
+            const int h_off = c * 32;
 
-            simd<float, 16> acc(0.0f);
+            simd<float, 32> acc(0.0f);
             for (int k = 0; k < top_k; ++k) {
                 float rw = topk_weights[m * w_stride + k];
-                acc += simd<float, 16>(block_load<sycl::half, 16>(
+                acc += simd<float, 32>(block_load<sycl::half, 32>(
                     pair_out + static_cast<size_t>(m * top_k + k) * hidden_size + h_off)) * rw;
             }
             if (include_shared) {
                 float rw = shared_gated ? topk_weights[m * w_stride + top_k] : 1.0f;
-                acc += simd<float, 16>(block_load<sycl::half, 16>(
+                acc += simd<float, 32>(block_load<sycl::half, 32>(
                     pair_out + static_cast<size_t>(total_pairs + m) * hidden_size + h_off)) * rw;
             }
             if (add_residual) {
-                acc += simd<float, 16>(block_load<sycl::half, 16>(
+                acc += simd<float, 32>(block_load<sycl::half, 32>(
                     x_res_inout + static_cast<size_t>(m) * hidden_size + h_off));
             }
-            block_store<sycl::half, 16>(
+            block_store<sycl::half, 32>(
                 x_res_inout + static_cast<size_t>(m) * hidden_size + h_off,
-                simd<sycl::half, 16>(acc));
+                simd<sycl::half, 32>(acc));
         });
 }
 

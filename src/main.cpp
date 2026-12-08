@@ -60,6 +60,24 @@ static int run_qwen4_b60_hardware_benchmark(const std::string& gguf_path) {
     carbide::StaticArena arena;
     arena.init_device(q, 384ULL * 1024ULL * 1024ULL);
 
+    // 0. Raw Cold-L2 GDDR6 Streaming Bandwidth Probe (128 MiB > 18 MiB L2, D32 256B L1:stream L2:uncached)
+    {
+        const size_t bytes   = 128ULL * 1024ULL * 1024ULL;
+        const size_t num_u32 = bytes / sizeof(uint32_t);
+        const int iters      = 30;
+        auto* raw_buf  = arena.alloc<uint32_t>(num_u32);
+        auto* raw_sink = arena.alloc<uint32_t>(16);
+        for (int i = 0; i < 4; ++i) carbide::kernels::launch_b60_raw_stream_bw_probe(q, raw_buf, raw_sink, num_u32);
+        q.wait();
+        auto t0 = clock::now();
+        for (int i = 0; i < iters; ++i) carbide::kernels::launch_b60_raw_stream_bw_probe(q, raw_buf, raw_sink, num_u32);
+        q.wait();
+        double ms  = std::chrono::duration<double, std::milli>(clock::now() - t0).count() / iters;
+        double gbs = (static_cast<double>(bytes) / 1e9) / (ms / 1e3);
+        std::cout << "  [Raw GDDR6 Cold-L2]  D32 256B Stream (128 MiB):       "
+                  << ms << " ms | " << gbs << " GB/s (" << (gbs / 456.0 * 100.0) << "% of 456 GB/s)\n";
+    }
+
     // 1. Cold-L2 Q4_K Decode Bandwidth Probe (4x rotating 10.5 MiB matrices = 42 MiB > 18 MiB L2)
     {
         const int N = 8192, K = 2048, rings = 4, iters = 40;
@@ -527,12 +545,14 @@ int main(int argc, char** argv) {
         std::string mtp_model_path;
         bool strict_vram = false;
         int max_context = 512;
+        float mtp_conf = 0.0f;
 
         for (int i = 2; i < argc; ++i) {
             std::string arg = argv[i];
             if (arg == "--host" && i + 1 < argc) srv.host = argv[++i];
             else if (arg == "--port" && i + 1 < argc) srv.port = std::stoi(argv[++i]);
             else if (arg == "--mtp-depth" && i + 1 < argc) srv.mtp_depth = std::stoi(argv[++i]);
+            else if (arg == "--mtp-conf" && i + 1 < argc) mtp_conf = std::stof(argv[++i]);
             else if (arg == "--mtp-model" && i + 1 < argc) mtp_model_path = argv[++i];
             else if (arg == "--max-context" && i + 1 < argc) max_context = std::stoi(argv[++i]);
             else if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
@@ -588,6 +608,7 @@ int main(int argc, char** argv) {
         }
         std::cout << engine.vram_and_roofline_report() << std::endl;
         engine.set_diagnose_level(srv.diagnose_level);
+        if (mtp_conf > 0.0f) engine.set_mtp_conf_threshold(mtp_conf);
         return carbide::run_http_server(engine, srv);
     }
 
@@ -599,6 +620,7 @@ int main(int argc, char** argv) {
         std::string mtp_model_path;
         bool strict_vram = false;
         int mtp_depth = 3;
+        float mtp_conf = 0.0f;
         int max_context = 2048;
         int max_tokens = 32;
         int prompt_len = 64;
@@ -609,6 +631,7 @@ int main(int argc, char** argv) {
             else if (arg == "--ple-gguf" && i + 1 < argc) ple_gguf_path = argv[++i];
             else if (arg == "--mtp-model" && i + 1 < argc) mtp_model_path = argv[++i];
             else if (arg == "--mtp-depth" && i + 1 < argc) mtp_depth = std::stoi(argv[++i]);
+            else if (arg == "--mtp-conf" && i + 1 < argc) mtp_conf = std::stof(argv[++i]);
             else if (arg == "--max-context" && i + 1 < argc) max_context = std::stoi(argv[++i]);
             else if (arg == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
             else if (arg == "--prompt-tokens" && i + 1 < argc) prompt_len = std::stoi(argv[++i]);
@@ -643,6 +666,7 @@ int main(int argc, char** argv) {
             engine.init_synthetic(cfg);
         }
         std::cout << engine.vram_and_roofline_report() << std::endl;
+        if (mtp_conf > 0.0f) engine.set_mtp_conf_threshold(mtp_conf);
 
         std::vector<int32_t> prompt;
         prompt.reserve(prompt_len);

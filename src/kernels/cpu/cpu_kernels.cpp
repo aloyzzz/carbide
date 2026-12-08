@@ -1245,6 +1245,32 @@ void argmax_f16(
     out_id[0] = best_i;
 }
 
+void linear_argmax_forward(
+    ExecContext& ctx,
+    const half_t* A_in,
+    const PackedWeightMatrix& W,
+    half_t* logits_fallback_scratch,
+    int M, int vocab_size,
+    float*   partial_vals,
+    int32_t* partial_idxs,
+    int32_t* out_ids,
+    float*   /*partial_sums*/,
+    float*   out_max_prob) {
+    linear_forward(ctx, A_in, W, nullptr, logits_fallback_scratch, M);
+    for (int m = 0; m < M; ++m) {
+        const half_t* row = logits_fallback_scratch + static_cast<size_t>(m) * W.N;
+        argmax_f16(ctx, row, vocab_size, partial_vals, partial_idxs, out_ids + m);
+        if (out_max_prob != nullptr && m == 0) {
+            float max_v = row[out_ids[0]].to_float();
+            double sum_exp = 0.0;
+            for (int i = 0; i < vocab_size; ++i) {
+                sum_exp += std::exp(static_cast<double>(row[i].to_float() - max_v));
+            }
+            out_max_prob[0] = (sum_exp > 0.0) ? static_cast<float>(1.0 / sum_exp) : 1.0f;
+        }
+    }
+}
+
 void sample_token_f16(
     ExecContext& /*ctx*/,
     const half_t* logits,
@@ -1339,7 +1365,7 @@ void mark_seen_tokens(
 }
 
 void qwen4_gdn_step_full(
-    ExecContext& /*ctx*/,
+    ExecContext& ctx,
     const half_t* qkv_in,
     const half_t* z_in,
     const half_t* raw_alpha,
@@ -1356,25 +1382,54 @@ void qwen4_gdn_step_full(
     const uint32_t* src_slots,
     const uint32_t* dst_slots,
     size_t state_slot_stride,
-    size_t conv_slot_stride) {
+    size_t conv_slot_stride,
+    int qkv_stride,
+    int z_stride,
+    float* specla_k,
+    float* specla_delta,
+    float* specla_dec,
+    const int32_t* dev_specla_commit_count,
+    const int32_t* dev_specla_bank,
+    size_t specla_k_bank_stride) {
 
     const int D = head_dim, h_k = num_k_heads, h_v = num_v_heads;
     const int qk_d = h_k * D, v_d = h_v * D, C = 2 * qk_d + v_d, hist = d_conv - 1;
+    const int eff_qkv_stride = (qkv_stride > 0) ? qkv_stride : C;
+    const int eff_z_stride   = (z_stride > 0)   ? z_stride   : v_d;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(D));
     const size_t s_stride = state_slot_stride ? state_slot_stride : (static_cast<size_t>(h_v) * D * D);
     const size_t c_stride = conv_slot_stride  ? conv_slot_stride  : (static_cast<size_t>(C) * std::max(1, hist));
+    const bool use_specla = (src_slots && dst_slots && specla_k && specla_delta && specla_dec &&
+                             dev_specla_commit_count && dev_specla_bank && specla_k_bank_stride > 0);
+
+    // SpecLA deferred commit of previous step's accepted updates before speculative verify
+    std::vector<float> specla_work_s;
+    int write_bank = 0;
+    if (use_specla) {
+        const int commit_cnt = *dev_specla_commit_count;
+        write_bank = (*dev_specla_bank) & 1;
+        const int read_bank = 1 - write_bank;
+        if (commit_cnt > 0) {
+            qwen4_gdn_specla_commit(
+                ctx, state_s, specla_k, specla_delta, specla_dec,
+                commit_cnt, read_bank, specla_k_bank_stride, h_k, h_v, D);
+        }
+        specla_work_s.assign(state_s, state_s + s_stride);
+    }
 
     for (int m = 0; m < M; ++m) {
-        const half_t* qkv_m = qkv_in + static_cast<size_t>(m) * C;
-        const half_t* z_m   = z_in   + static_cast<size_t>(m) * v_d;
+        const half_t* qkv_m = qkv_in + static_cast<size_t>(m) * eff_qkv_stride;
+        const half_t* z_m   = z_in   + static_cast<size_t>(m) * eff_z_stride;
         const half_t* al_m  = raw_alpha + static_cast<size_t>(m) * h_v;
         const half_t* be_m  = raw_beta  + static_cast<size_t>(m) * h_v;
         half_t*       out_m = o_out  + static_cast<size_t>(m) * v_d;
 
         const float* src_cs_base = (src_slots && dst_slots) ? (conv_state + static_cast<size_t>(src_slots[m]) * c_stride) : conv_state;
         float*       dst_cs_base = (src_slots && dst_slots) ? (conv_state + static_cast<size_t>(dst_slots[m]) * c_stride) : conv_state;
-        const float* src_s_base  = (src_slots && dst_slots) ? (state_s    + static_cast<size_t>(src_slots[m]) * s_stride) : state_s;
-        float*       dst_s_base  = (src_slots && dst_slots) ? (state_s    + static_cast<size_t>(dst_slots[m]) * s_stride) : state_s;
+        const float* src_s_base  = use_specla ? specla_work_s.data()
+                                              : ((src_slots && dst_slots) ? (state_s + static_cast<size_t>(src_slots[m]) * s_stride) : state_s);
+        float*       dst_s_base  = use_specla ? specla_work_s.data()
+                                              : ((src_slots && dst_slots) ? (state_s + static_cast<size_t>(dst_slots[m]) * s_stride) : state_s);
 
         for (int c = 0; c < C; ++c) {
             const float* src_cs = src_cs_base + static_cast<size_t>(c) * hist;
@@ -1418,6 +1473,9 @@ void qwen4_gdn_step_full(
                     sk += s * k_vec[i];
                 }
                 float delta = (v_vec[j] - sk) * beta;
+                if (use_specla) {
+                    specla_delta[(static_cast<size_t>(m) * h_v + h) * D + j] = delta;
+                }
                 float o_hj = 0.0f;
                 for (int i = 0; i < D; ++i) {
                     float s = dst_S_h[i * D + j] + k_vec[i] * delta;
@@ -1427,10 +1485,48 @@ void qwen4_gdn_step_full(
                 v_vec[j] = o_hj;
                 sum_sq += o_hj * o_hj;
             }
+            if (use_specla) {
+                specla_dec[static_cast<size_t>(m) * h_v + h] = dec;
+                if (h < h_k) {
+                    float* dst_k = specla_k + static_cast<size_t>(write_bank) * specla_k_bank_stride +
+                                   (static_cast<size_t>(m) * h_k + kh) * D;
+                    std::memcpy(dst_k, k_vec, static_cast<size_t>(D) * sizeof(float));
+                }
+            }
             float inv_rms = 1.0f / std::sqrt(sum_sq / static_cast<float>(D) + eps);
             for (int d = 0; d < D; ++d) {
                 float zg = 1.0f / (1.0f + std::exp(-z_m[static_cast<size_t>(h) * D + d].to_float()));
                 out_m[static_cast<size_t>(h) * D + d] = half_t::from_float(v_vec[d] * inv_rms * ssm_norm[d] * zg);
+            }
+        }
+    }
+}
+
+void qwen4_gdn_specla_commit(
+    ExecContext& /*ctx*/,
+    float* state_s,
+    const float* specla_k,
+    const float* specla_delta,
+    const float* specla_dec,
+    int commit_count,
+    int read_bank,
+    size_t specla_k_bank_stride,
+    int num_k_heads, int num_v_heads, int head_dim) {
+    if (commit_count <= 0) return;
+    const int D = head_dim, h_k = num_k_heads, h_v = num_v_heads;
+    const float* k_bank = specla_k + static_cast<size_t>(read_bank & 1) * specla_k_bank_stride;
+    for (int p = 0; p < commit_count; ++p) {
+        for (int h = 0; h < h_v; ++h) {
+            const int kh = h % h_k;
+            const float dec = specla_dec[static_cast<size_t>(p) * h_v + h];
+            const float* k_vec = k_bank + (static_cast<size_t>(p) * h_k + kh) * D;
+            const float* d_vec = specla_delta + (static_cast<size_t>(p) * h_v + h) * D;
+            float* S_h = state_s + static_cast<size_t>(h) * D * D;
+            for (int j = 0; j < D; ++j) {
+                const float dj = d_vec[j];
+                for (int i = 0; i < D; ++i) {
+                    S_h[i * D + j] = S_h[i * D + j] * dec + k_vec[i] * dj;
+                }
             }
         }
     }

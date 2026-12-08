@@ -293,6 +293,20 @@ void argmax_f16(
     int32_t* partial_idxs,     // [256]
     int32_t* out_id);          // [1]
 
+// Fused LM head linear + Stage-1/Stage-2 argmax (and optional max_prob confidence for MTP).
+// Eliminates [M, vocab] FP16 logit writes & reads on B60 Q6_K/W4 nosplit heads.
+void linear_argmax_forward(
+    ExecContext& ctx,
+    const half_t* A_in,
+    const PackedWeightMatrix& W,
+    half_t* logits_fallback_scratch,
+    int M, int vocab_size,
+    float*   partial_vals,
+    int32_t* partial_idxs,
+    int32_t* out_ids,
+    float*   partial_sums = nullptr,
+    float*   out_max_prob = nullptr);
+
 // GPU On-Device Top-K / Top-P / Temperature Sampling over FP16 logits [vocab_size] -> 4-byte out_id[0]
 // Uses device-resident rng_seed / temperature / top_k / top_p when dev_args != nullptr (graph-capture safe!)
 void sample_token_f16(
@@ -342,7 +356,27 @@ void qwen4_gdn_step_full(
     const uint32_t* src_slots = nullptr,
     const uint32_t* dst_slots = nullptr,
     size_t state_slot_stride = 0,
-    size_t conv_slot_stride = 0);
+    size_t conv_slot_stride = 0,
+    int qkv_stride = 0,
+    int z_stride = 0,
+    float* specla_k = nullptr,
+    float* specla_delta = nullptr,
+    float* specla_dec = nullptr,
+    const int32_t* dev_specla_commit_count = nullptr,
+    const int32_t* dev_specla_bank = nullptr,
+    size_t specla_k_bank_stride = 0);
+
+// Flush pending SpecLA deferred rank-1 updates into durable GDN state_s
+void qwen4_gdn_specla_commit(
+    ExecContext& ctx,
+    float* state_s,
+    const float* specla_k,
+    const float* specla_delta,
+    const float* specla_dec,
+    int commit_count,
+    int read_bank,
+    size_t specla_k_bank_stride,
+    int num_k_heads, int num_v_heads, int head_dim);
 
 // Batched MTP EH concat: eh_out[m, s, 0..H-1] = emb[m, :], eh_out[m, s, H..2H-1] = h[m, s, :]
 void qwen4_mtp_concat_eh(
@@ -515,6 +549,17 @@ void launch_qwen_w4a16_decode_nosplit_b60(
     const sycl::half* Bias, const sycl::half* Residual,
     sycl::half* Y_out, int N, int K);
 
+template <int GROUP_SIZE>
+void launch_qwen_w4a16_decode_nosplit_argmax_b60(
+    sycl::queue& q,
+    const sycl::half* X, const uint8_t* W_packed,
+    const sycl::half* Scales, const sycl::half* Szps,
+    const sycl::half* Bias,
+    int N, int K, int vocab_size,
+    float* partial_vals, int32_t* partial_idxs,
+    int32_t* out_id,
+    float* partial_sums = nullptr, float* out_max_prob = nullptr);
+
 template <int SPLIT_K, int GROUP_SIZE>
 void launch_qwen_w4a16_fused_swiglu_decode_b60(
     sycl::queue& q,
@@ -602,6 +647,15 @@ void launch_qwen_q6k_decode_nosplit_batch_b60(
     const sycl::half* Scales, const sycl::half* Bias, const sycl::half* Residual,
     sycl::half* Y_out, int M, int N, int K);
 
+void launch_qwen_q6k_decode_nosplit_batch_argmax_b60(
+    sycl::queue& q,
+    const sycl::half* X, const uint8_t* W_lo, const uint8_t* W_hi,
+    const sycl::half* Scales, const sycl::half* Bias,
+    int M, int N, int K, int vocab_size,
+    float* partial_vals, int32_t* partial_idxs,
+    int32_t* out_ids,
+    float* partial_sums = nullptr, float* out_max_prob = nullptr);
+
 template <int SPLIT_K>
 void launch_qwen_q8_0_decode_splitk_b60(
     sycl::queue& q,
@@ -635,6 +689,13 @@ void launch_qwen4_hc_silu_up_mix_q8_b60(
     const sycl::half* W_up_scales,
     sycl::half* Mixed_out,
     int H, int hc, int hc_lr, int M = 1, int lo_stride = 0);
+
+// Raw cold-L2 GDDR6 streaming bandwidth probe (D32 256B L1:streaming L2:uncached)
+void launch_b60_raw_stream_bw_probe(
+    sycl::queue& q,
+    const uint32_t* src,
+    uint32_t* sink,
+    size_t num_u32);
 #endif
 
 } // namespace kernels

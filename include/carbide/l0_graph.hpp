@@ -38,6 +38,8 @@ struct VerifyParams {
     uint32_t src_slots[MAX_VERIFY_SPEC]  = {};
     uint32_t dst_slots[MAX_VERIFY_SPEC]  = {};
     uint32_t rng_seed                    = 42;
+    int32_t  gdn_commit_count            = 0;
+    int32_t  gdn_specla_bank             = 0;
 };
 
 class DecodeGraphCapture {

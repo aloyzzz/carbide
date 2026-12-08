@@ -229,13 +229,13 @@ slot = (kv_layer * max_pages + block_table[pos / page_size]) * page_size + (pos 
 
 ### GDNStatePool
 
-`ring_size = 1 + max(0, cfg.mtp_depth)` slots per GDN layer; each slot is `[num_v_heads, head_dim, head_dim]` floats plus conv history `[conv_channels, conv_kernel-1]`. One additional checkpoint slot per layer (separate arrays) is copied from the committed slot after prefill.
+`ring_size = (spec_depth > 0) ? (2 + spec_depth) : 1` conv-history slots per GDN layer (`[conv_channels, conv_kernel-1]`). For real Qwen4 geometry (`head_dim == 128 && conv_kernel == 4 && spec_depth > 0`), SpecLA deferred factor commit is enabled (`use_specla = true`): only **1 durable state slot** (`state_ring_slots = 1`, `[num_v_heads, 128, 128]` floats) is allocated per layer alongside compact rank-1 factor buffers (`specla_k` ping-ponged across 2 banks, `specla_delta`, `specla_dec`), reclaiming `(ring_size - 1)` copies of `S` (~289 MiB on 30-layer Qwen4). Non-SpecLA geometries allocate `ring_size` state slots. One additional checkpoint slot per layer (separate arrays) is copied from the committed slot after prefill.
 
 ```cpp
 spec_slot(step) = (committed_slot + 1 + step) % ring_size;
 ```
 
-`save_checkpoint()`/`restore_checkpoint()` move the committed slot to/from the checkpoint region via async D2D copies and reset `committed_slot = 0`, which is what makes prefix reuse exact for recurrent state. Layer geometry comes from the config (`gdn_num_k_heads`, `gdn_num_v_heads`, `gdn_head_dim`, `gdn_conv_kernel`).
+During MTP verify, `qwen4_gdn_step_full` holds all 4 rows of `S` (32 GRFs/thread) in registers across all `M` tokens: it applies `VerifyParams::gdn_commit_count` pending updates from the previous step's `read_bank`, writes committed `S` once, runs the `M` speculative tokens purely in registers, and stores only the compact `(k, delta, dec)` factors to `write_bank`. `QwenEngine::flush_pending_gdn_specla()` invokes `qwen4_gdn_specla_commit` before non-verify transitions (`M=1` decode, `forward()`, or `save_checkpoint()`). Layer geometry comes from the config (`gdn_num_k_heads`, `gdn_num_v_heads`, `gdn_head_dim`, `gdn_conv_kernel`).
 
 ## Kernel API
 
@@ -253,6 +253,8 @@ spec_slot(step) = (committed_slot + 1 + step) % ring_size;
 | `moe_grouped_batched_forward` | M>1, bucket-sorted grouped GEMMs |
 | `embedding_lookup`, `pack_qkv_rows` | table gather; Q/K/V row interleave |
 | `argmax_f16`, `sample_token_f16`, `mark_seen_tokens` | device-side selection with presence penalty |
+| `linear_argmax_forward` | fused LM-head GEMV + WG SLM stage-1/stage-2 argmax (+ optional `max_prob` online softmax) |
+| `qwen4_gdn_specla_commit` | flush pending SpecLA rank-1 `(k, delta, dec)` updates into durable GDN state `S` |
 | `qwen4_gdn_decode_step`, `qwen4_gdn_prefill_chunk`, `qwen4_gdn_step_full` | GDN variants |
 | `qwen4_hc_*`, `qwen4_mtp_concat_eh` | hyper-connection read/write/mix, MTP EH concat |
 | `qwen4_qsa_unpack_qkv`, `qwen4_qsa_apply_gate`, `qwen4_qsa_indexer_topk` | QSA unpack/gate; indexer exists but is unused |
@@ -270,8 +272,8 @@ Exact conditions, in file order:
 | `W4_B60_VNNI2_G128` | `M == 1` | `launch_qwen_w4a16_decode_splitk_b60<8, 128>` |
 | | `M > 1` | `launch_qwen_w4a16_gemm_b60<128>` |
 | `W4A8_*` | any `M` | quantize activation row on device (16-wide `hmax(abs)`, clamp ±127), then `launch_qwen_w4a8_gemm_b60<G>` |
-| `Q6_K_B60_VNNI2` | `M == 1 && N ≥ 16384` | `launch_qwen_q6k_decode_nosplit_b60` |
-| | `2 ≤ M ≤ 4 && N ≥ 16384` | `launch_qwen_q6k_decode_nosplit_batch_b60` |
+| `Q6_K_B60_VNNI2` | `M == 1 && N ≥ 16384` | `launch_qwen_q6k_decode_nosplit_b60` (double-buffered; `_batch_argmax` when greedy) |
+| | `2 ≤ M ≤ 6 && N ≥ 16384` | `launch_qwen_q6k_decode_nosplit_batch_b60` (double-buffered; `_batch_argmax` when greedy) |
 | | `M == 1 \|\| N < 32` | per-row `launch_qwen_q6k_decode_splitk_b60<8>` |
 | | else | `launch_qwen_q6k_gemm_b60` |
 | `Q8_0_B60_VNNI2` | `M == 1 && N ≥ 16384` | `launch_qwen_q8_0_decode_nosplit_b60` |
@@ -285,7 +287,7 @@ Exact conditions, in file order:
 
 W4A8 activation scratch uses `ctx_.w4a8_a_i8/a_sc` when `M·K ≤ w4a8_cap_elems` and `M ≤ w4a8_cap_rows`; otherwise it allocates `malloc_device`, waits, and frees. `fused_swiglu_forward` always uses split-K 8 at `M == 1` and the 256-GRF DPAS GEMM otherwise.
 
-The three batched kernels exist because MTP verification is always `M = 2..4`: `_nosplit_batch` variants keep four register accumulators and load each weight tile once for all rows, `_narrow_batch` handles `N < 16` projections (`hc_inject` N=4, `ssm_alpha/beta`) with SK=16, ceil(N/16) tiles and a masked tail store.
+The batched kernels serve MTP verification (`M = 2..6`): `_nosplit_batch` variants keep register accumulators, double-buffer streaming weight loads (`L1: streaming, L2: uncached`), and fuse stage-1 SLM argmax (`_batch_argmax`) for greedy decode/verify/draft to eliminate `[M, vocab]` FP16 logit round-trips. `_narrow_batch` handles `N < 16` projections (`hc_inject` N=4, `ssm_alpha/beta`). On GDN layers with Unsloth `attn_qkv_gate.weight`, the tensor stays fused in `lw.w_qkv` and `qwen4_gdn_step_full` reads `qkv` and `z` strided directly from `buf_qkv_`. In batched MoE (`moe_grouped_batched_forward`), small-M (`M ≤ 8`) grouped kernels branch uniformly on `count == 1` to a 1-row Split-K FMA fast path (avoiding 4× wasted DPAS rows on singleton buckets), and the bundled shared expert splits out to the 128-GRF SK=8 kernel at `M ≥ 4`.
 
 ### Prefill GEMM (256-GRF)
 
@@ -461,22 +463,22 @@ flowchart TD
 `forward_batch_sampled(tokens, start_pos, sampling, rng_state, use_spec_slots)` is the primary verify entry point:
 
 1. Fill `host_verify_params_` (`pos_base`, `committed_slot`, and per-token `src_slots`/`dst_slots`). With `chain_gdn` (spec slots enabled, Qwen4, `ring_size > 1`) token 0 reads the committed slot and each later token reads the previous token's speculative slot, writing its own slot. Without it, every token reads and writes the committed slot.
-2. Replay/capture `verify_graph_` keyed by `(M, greedy_no_penalty)`.
-3. If greedy without penalty, `argmax_f16` per row already ran inside the graph; otherwise `sample_token_f16` per row runs afterwards with a freshly advanced seed.
+2. Replay/capture `verify_graphs_[M]` (independent per-`M` cache for `M = 1..8`) keyed by `greedy_no_penalty`.
+3. If greedy without penalty, fused `linear_argmax_forward` already ran inside the graph; otherwise `sample_token_f16` per row runs afterwards with a freshly advanced seed.
 4. Read back only `M × 4` bytes from `buf_verify_tokens_`.
 
 ## Graph capture
 
-`DecodeGraphCapture` wraps `sycl::ext::oneapi::experimental::command_graph` (modifiable → finalize → executable). `capture(body)` catches any exception and reports a fallback instead of crashing; `replay_async()` submits; `reset()` drops the executable.
+`DecodeGraphCapture` wraps `sycl::ext::oneapi::experimental::command_graph` (modifiable → finalize → executable). `capture(body)` catches any exception and reports a fallback instead of crashing; `replay_async()` submits; `reset()` drops the executable. One-time graph capture latency is tracked separately (`mtp_draft_capture_ms` / `mtp_verify_capture_ms`) so `exec=` reflects pure replay cost.
 
 - `MutableDecodeArgs {token_id, seq_pos, kv_block_offset, spec_state_slot, rng_seed, temperature, top_p, top_k, presence_penalty}` lives in device USM. `update_args()` memcpys it, `device_args_ptr()` / `device_seq_pos_ptr()` hand device pointers to the recorded kernels so only scalars change per token.
-- `VerifyParams {pos_base, committed_slot, src_slots[16], dst_slots[16], rng_seed}` is a mirror in device memory; `MAX_VERIFY_SPEC = 16` (MTP B=3..4, DFlash2 B=8..16).
+- `VerifyParams {pos_base, committed_slot, src_slots[16], dst_slots[16], rng_seed, gdn_commit_count, gdn_specla_bank}` is a mirror in device memory; `MAX_VERIFY_SPEC = 16` (MTP B=2..6, DFlash2 B=8..16).
 
 | Graph | Key | Body |
 |---|---|---|
 | `decode_graph_` | `decode_graph_mode_` ∈ {1 logits, 2 greedy argmax, 3 device sample} | one M=1 token through all layers + head |
-| `verify_graph_` | `(verify_graph_batch_, verify_graph_argmax_)` | M tokens through all layers + batched head (+ per-row argmax when greedy) |
-| `mtp_draft_graph_` | single, only when drafting from `buf_mtp_h_` | one MTP draft step |
+| `verify_graphs_[1..8]` | per-`M` slot + `verify_graph_argmax_[M]` | M tokens through all layers + batched head (fused argmax when greedy) |
+| `mtp_draft_graph_` | single, only when drafting from `buf_mtp_h_` | one MTP draft step (+ fused argmax & `max_prob` confidence) |
 
 Graphs are invalidated by `init_scratch_and_kv()`. `DiagnoseLevel::OPS` bypasses all graphs (`run_decode_m1_body` / `run_verify_body` called directly) so per-op GPU timing is real.
 
@@ -570,8 +572,8 @@ Streaming returns `text/event-stream` with `Transfer-Encoding: chunked`: `send_s
 | `--sanity-gguf <f>` | `--mtp-depth`, `--mtp-model`, `--max-tokens`, `--max-context`, `--strict-vram` | real-tensor kernel check, then optional full GGUF+MTP generation |
 | `--benchmark` | `--profile q4_k_m\|q4_k_l\|g128`, `--arch qwen2.5\|qwen3\|qwen3moe\|qwen4`, `--mtp-depth`, `--diagnose` | self-test, synthetic prefill/decode + MTP stats |
 | `--bench-qwen4-b60 [gguf]` | | SYCL-only: cold-L2 decode bandwidth, grouped/batched MoE, GDN, prefill DPAS, MTP projections |
-| `--serve` | `--host`, `--port`, `--model`, `--arch`, `--profile`, `--mtp-depth`, `--mtp-model`, `--ple-gguf`, `--max-context`, `--strict-vram`, `--diagnose`, `--diagnose-ops`, `--diagnose-level` | self-test, load, print roofline, serve |
-| `--diagnose` | `--model`, `--ple-gguf`, `--mtp-model`, `--mtp-depth`, `--max-context`, `--max-tokens`, `--prompt-tokens`, `--profile`, `--arch`, `--strict-vram` | warmup, then two passes: SUMMARY (graphs on) and OPS (graphs bypassed, capped at 16 tokens) |
+| `--serve` | `--host`, `--port`, `--model`, `--arch`, `--profile`, `--mtp-depth`, `--mtp-conf`, `--mtp-model`, `--ple-gguf`, `--max-context`, `--strict-vram`, `--diagnose`, `--diagnose-ops`, `--diagnose-level` | self-test, load, print roofline, serve |
+| `--diagnose` | `--model`, `--ple-gguf`, `--mtp-model`, `--mtp-depth`, `--mtp-conf`, `--max-context`, `--max-tokens`, `--prompt-tokens`, `--profile`, `--arch`, `--strict-vram` | warmup, then two passes: SUMMARY (graphs on) and OPS (graphs bypassed, capped at 16 tokens) |
 | `--run <b60w4>` | `--max-tokens` | load container and greedy-generate from `{1,2,3,4}` |
 
 `--serve` and `--benchmark` abort when the startup self-test fails; `--sanity-gguf` runs the real-tensor check first and only continues to generation when `--mtp-depth > 0`. `--serve` loads `.gguf` by extension, otherwise `.b60w4`, otherwise a synthetic preset.

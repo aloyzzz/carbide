@@ -141,17 +141,19 @@ struct DiagnoseReport {
     double m1_d2h_ms     = 0.0;
 
     // Level 1: MTP speculative decode breakdown (MTP ON)
-    int    mtp_draft_calls     = 0;
-    double mtp_draft_total_ms  = 0.0;
-    double mtp_draft_embd_ms   = 0.0;
-    double mtp_draft_exec_ms   = 0.0;
-    double mtp_draft_d2h_ms    = 0.0;
+    int    mtp_draft_calls      = 0;
+    double mtp_draft_total_ms   = 0.0;
+    double mtp_draft_embd_ms    = 0.0;
+    double mtp_draft_capture_ms = 0.0;
+    double mtp_draft_exec_ms    = 0.0;
+    double mtp_draft_d2h_ms     = 0.0;
 
-    int    mtp_verify_calls    = 0;
-    double mtp_verify_total_ms = 0.0;
-    double mtp_verify_embd_ms  = 0.0;
-    double mtp_verify_ple_ms   = 0.0;
-    double mtp_verify_exec_ms  = 0.0;
+    int    mtp_verify_calls      = 0;
+    double mtp_verify_total_ms   = 0.0;
+    double mtp_verify_embd_ms    = 0.0;
+    double mtp_verify_ple_ms     = 0.0;
+    double mtp_verify_capture_ms = 0.0;
+    double mtp_verify_exec_ms    = 0.0;
     double mtp_verify_sample_ms = 0.0;
     double mtp_verify_d2h_ms   = 0.0;
     double mtp_promote_ms      = 0.0;
@@ -229,10 +231,13 @@ struct DiagnoseReport {
                 << " (" << (stats.mtp_acceptance_rate() * 100.0) << "%)\n"
                 << "    mtp_draft (" << mtp_draft_calls << " calls):  " << std::setw(8) << mtp_draft_total_ms
                 << " ms (" << std::setw(5) << pct(mtp_draft_total_ms) << "%) | " << avg_draft_ms << " ms/step"
-                << " [embd=" << mtp_draft_embd_ms << " exec=" << mtp_draft_exec_ms << " d2h=" << mtp_draft_d2h_ms << "]\n"
+                << " [embd=" << mtp_draft_embd_ms
+                << (mtp_draft_capture_ms > 0.0 ? (" cap=" + std::to_string(static_cast<int>(mtp_draft_capture_ms + 0.5))) : "")
+                << " exec=" << mtp_draft_exec_ms << " d2h=" << mtp_draft_d2h_ms << "]\n"
                 << "    mtp_verify (" << mtp_verify_calls << " calls): " << std::setw(8) << mtp_verify_total_ms
                 << " ms (" << std::setw(5) << pct(mtp_verify_total_ms) << "%) | " << avg_ver_ms << " ms/step"
                 << " [embd=" << mtp_verify_embd_ms << " ple=" << mtp_verify_ple_ms
+                << (mtp_verify_capture_ms > 0.0 ? (" cap=" + std::to_string(static_cast<int>(mtp_verify_capture_ms + 0.5))) : "")
                 << " exec=" << mtp_verify_exec_ms << " samp=" << mtp_verify_sample_ms
                 << " d2h=" << mtp_verify_d2h_ms << "]\n"
                 << "    state_promote:        " << std::setw(8) << mtp_promote_ms
@@ -380,12 +385,14 @@ struct DiagnoseReport {
             << ",\"mtp_draft_calls\":" << mtp_draft_calls
             << ",\"mtp_draft_total\":" << mtp_draft_total_ms
             << ",\"mtp_draft_embd\":" << mtp_draft_embd_ms
+            << ",\"mtp_draft_capture\":" << mtp_draft_capture_ms
             << ",\"mtp_draft_exec\":" << mtp_draft_exec_ms
             << ",\"mtp_draft_d2h\":" << mtp_draft_d2h_ms
             << ",\"mtp_verify_calls\":" << mtp_verify_calls
             << ",\"mtp_verify_total\":" << mtp_verify_total_ms
             << ",\"mtp_verify_embd\":" << mtp_verify_embd_ms
             << ",\"mtp_verify_ple\":" << mtp_verify_ple_ms
+            << ",\"mtp_verify_capture\":" << mtp_verify_capture_ms
             << ",\"mtp_verify_exec\":" << mtp_verify_exec_ms
             << ",\"mtp_verify_sample\":" << mtp_verify_sample_ms
             << ",\"mtp_verify_d2h\":" << mtp_verify_d2h_ms

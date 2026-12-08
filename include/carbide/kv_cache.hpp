@@ -208,13 +208,25 @@ struct GDNStatePool {
     int      head_dim       = 0;
     int      conv_kernel    = 4;
     int      conv_channels  = 0;
-    int      spec_depth     = 0; // speculative depth; ring_size = 1 + spec_depth
-    uint32_t ring_size      = 1;
+    int      spec_depth       = 0; // speculative depth; ring_size = 2 + spec_depth (for conv ring)
+    uint32_t ring_size        = 1;
+    uint32_t state_ring_slots = 1; // 1 when SpecLA deferred commit is active, else ring_size
+    bool     use_specla       = false;
+    int32_t  pending_commit_count = 0;
+    int32_t  specla_bank          = 0; // ping-pong bank (0 or 1) for race-free specla_k
 
-    // State tensor: [num_gdn_layers, ring_size, num_v_heads, head_dim, head_dim]
+    // State tensor: [num_gdn_layers, state_ring_slots, num_v_heads, head_dim, head_dim]
     float* state_ring = nullptr;
     // Short conv1d history: [num_gdn_layers, ring_size, conv_channels, conv_kernel - 1]
     float* conv_state = nullptr;
+    // SpecLA deferred rank-1 commit factors (only when use_specla == true):
+    //   specla_k:     [num_gdn_layers, 2, MAX_SPECLA_M, num_k_heads, head_dim] (ping-ponged)
+    //   specla_delta: [num_gdn_layers, MAX_SPECLA_M, num_v_heads, head_dim]
+    //   specla_dec:   [num_gdn_layers, MAX_SPECLA_M, num_v_heads]
+    static constexpr int MAX_SPECLA_M = 16;
+    float* specla_k     = nullptr;
+    float* specla_delta = nullptr;
+    float* specla_dec   = nullptr;
     // Single-slot prefix-reuse checkpoint (saved after prompt prefill)
     float* checkpoint_state = nullptr; // [num_gdn_layers, num_v_heads, head_dim, head_dim]
     float* checkpoint_conv  = nullptr; // [num_gdn_layers, conv_channels, conv_kernel - 1]
@@ -232,21 +244,49 @@ struct GDNStatePool {
         return static_cast<size_t>(conv_channels) * std::max(1, conv_kernel - 1);
     }
 
+    inline size_t specla_k_bank_stride() const {
+        return static_cast<size_t>(MAX_SPECLA_M) * num_k_heads * head_dim;
+    }
+    inline size_t specla_delta_layer_stride() const {
+        return static_cast<size_t>(MAX_SPECLA_M) * num_v_heads * head_dim;
+    }
+    inline size_t specla_dec_layer_stride() const {
+        return static_cast<size_t>(MAX_SPECLA_M) * num_v_heads;
+    }
+    inline float* layer_specla_k(int gdn_layer) const {
+        return specla_k ? (specla_k + static_cast<size_t>(gdn_layer) * 2 * specla_k_bank_stride()) : nullptr;
+    }
+    inline float* layer_specla_delta(int gdn_layer) const {
+        return specla_delta ? (specla_delta + static_cast<size_t>(gdn_layer) * specla_delta_layer_stride()) : nullptr;
+    }
+    inline float* layer_specla_dec(int gdn_layer) const {
+        return specla_dec ? (specla_dec + static_cast<size_t>(gdn_layer) * specla_dec_layer_stride()) : nullptr;
+    }
+
+    static bool supports_specla(const QwenModelConfig& cfg, int eff_spec) {
+        return eff_spec > 0 && cfg.gdn_head_dim == 128 && cfg.gdn_conv_kernel == 4;
+    }
+
     static size_t required_bytes(const QwenModelConfig& cfg, int min_spec_depth = 0) {
         if (cfg.arch != QwenArch::QWEN4_HYBRID) return 0;
         int gdn_layers = cfg.num_layers - cfg.num_kv_layers();
-        // ring_size + 1 checkpoint slot. When MTP is enabled (spec_depth > 0), a
-        // verify batch processes M = spec_depth + 1 tokens starting from
-        // committed_slot and writing to (committed_slot + 1 + m) % ring_size for
-        // m = 0..spec_depth. Keeping committed_slot untouched in case all drafts
-        // are rejected (or m=0 needs rollback) requires ring_size >= spec_depth + 2.
         const int eff_spec = std::max(std::max(0, cfg.mtp_depth), min_spec_depth);
         const int r_size = (eff_spec > 0) ? (2 + eff_spec) : 1;
-        int total_slots = r_size + 1;
+        const bool specla = supports_specla(cfg, eff_spec);
+        const int s_ring_slots = specla ? 1 : r_size;
+        int total_s_slots = s_ring_slots + 1;
+        int total_c_slots = r_size + 1;
         int c_ch  = (2 * cfg.gdn_num_k_heads + cfg.gdn_num_v_heads) * cfg.gdn_head_dim;
-        size_t state_elems = static_cast<size_t>(gdn_layers) * total_slots * cfg.gdn_num_v_heads * cfg.gdn_head_dim * cfg.gdn_head_dim;
-        size_t conv_elems  = static_cast<size_t>(gdn_layers) * total_slots * std::max(1, cfg.gdn_conv_kernel - 1) * c_ch;
-        return (state_elems + conv_elems) * sizeof(float) + 8192;
+        size_t state_elems = static_cast<size_t>(gdn_layers) * total_s_slots * cfg.gdn_num_v_heads * cfg.gdn_head_dim * cfg.gdn_head_dim;
+        size_t conv_elems  = static_cast<size_t>(gdn_layers) * total_c_slots * std::max(1, cfg.gdn_conv_kernel - 1) * c_ch;
+        size_t specla_elems = 0;
+        if (specla) {
+            specla_elems = static_cast<size_t>(gdn_layers) * MAX_SPECLA_M *
+                (2 * static_cast<size_t>(cfg.gdn_num_k_heads) * cfg.gdn_head_dim +
+                 static_cast<size_t>(cfg.gdn_num_v_heads) * cfg.gdn_head_dim +
+                 static_cast<size_t>(cfg.gdn_num_v_heads));
+        }
+        return (state_elems + conv_elems + specla_elems) * sizeof(float) + 16384;
     }
 
     void init(StaticArena& arena, const QwenModelConfig& cfg, int min_spec_depth = 0) {
@@ -259,14 +299,23 @@ struct GDNStatePool {
         conv_channels  = (2 * num_k_heads + num_v_heads) * head_dim;
         spec_depth     = std::max(std::max(0, cfg.mtp_depth), min_spec_depth);
         ring_size      = static_cast<uint32_t>((spec_depth > 0) ? (2 + spec_depth) : 1);
+        use_specla     = supports_specla(cfg, spec_depth);
+        state_ring_slots = use_specla ? 1u : ring_size;
         committed_slot = 0;
+        pending_commit_count = 0;
+        specla_bank = 0;
 
-        size_t state_elems = static_cast<size_t>(num_gdn_layers) * ring_size * state_slot_stride();
+        size_t state_elems = static_cast<size_t>(num_gdn_layers) * state_ring_slots * state_slot_stride();
         size_t conv_elems  = static_cast<size_t>(num_gdn_layers) * ring_size * conv_slot_stride();
         state_ring       = arena.alloc<float>(state_elems);
         conv_state       = arena.alloc<float>(conv_elems);
         checkpoint_state = arena.alloc<float>(static_cast<size_t>(num_gdn_layers) * state_slot_stride());
         checkpoint_conv  = arena.alloc<float>(static_cast<size_t>(num_gdn_layers) * conv_slot_stride());
+        if (use_specla) {
+            specla_k     = arena.alloc<float>(static_cast<size_t>(num_gdn_layers) * 2 * specla_k_bank_stride());
+            specla_delta = arena.alloc<float>(static_cast<size_t>(num_gdn_layers) * specla_delta_layer_stride());
+            specla_dec   = arena.alloc<float>(static_cast<size_t>(num_gdn_layers) * specla_dec_layer_stride());
+        }
     }
 
     void save_checkpoint(const StaticArena& arena) const {
@@ -299,11 +348,11 @@ struct GDNStatePool {
     }
 
     float* layer_state_base(int gdn_layer) const {
-        return state_ring + static_cast<size_t>(gdn_layer) * ring_size * state_slot_stride();
+        return state_ring + static_cast<size_t>(gdn_layer) * state_ring_slots * state_slot_stride();
     }
 
     float* layer_state(int gdn_layer, uint32_t slot) const {
-        return layer_state_base(gdn_layer) + static_cast<size_t>(slot % ring_size) * state_slot_stride();
+        return layer_state_base(gdn_layer) + static_cast<size_t>(slot % state_ring_slots) * state_slot_stride();
     }
 
     float* layer_conv_state_base(int gdn_layer) const {
@@ -325,8 +374,10 @@ struct GDNStatePool {
 
     void reset(const StaticArena& arena) {
         committed_slot = 0;
+        pending_commit_count = 0;
+        specla_bank = 0;
         if (state_ring && num_gdn_layers > 0) {
-            size_t state_elems = static_cast<size_t>(num_gdn_layers) * ring_size * state_slot_stride();
+            size_t state_elems = static_cast<size_t>(num_gdn_layers) * state_ring_slots * state_slot_stride();
             arena.zero(state_ring, state_elems * sizeof(float));
         }
         if (conv_state && num_gdn_layers > 0) {
