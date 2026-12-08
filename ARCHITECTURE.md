@@ -24,6 +24,7 @@ flowchart TB
         KV["PagedKVCache"]
         GDN["GDNStatePool<br/>ring + checkpoint"]
         SEEN["buf_seen_tokens_"]
+        PLEC["ple_row_cache_<br/>host direct-mapped"]
     end
 
     subgraph Ingest["Weight ingestion"]
@@ -57,6 +58,7 @@ flowchart TB
 
 | Path | Lines | Responsibility |
 |---|---|---|
+| `AGENTS.md` | 24 | Agent commit policy and doc-sync rule |
 | `include/carbide/types.hpp` | 276 | `half_t`, `fp8_e4m3fn_t`, B60 constants, `QuantFormat`, `PackedWeightMatrix`, dispatch policy |
 | `include/carbide/quant_profile.hpp` | 161 | `QuantProfile`, `TensorRole`, role→format mapping, bytes-per-weight table |
 | `include/carbide/model_config.hpp` | 276 | `QwenModelConfig`, arch/layer/KV enums, sampling presets, model presets |
@@ -66,20 +68,20 @@ flowchart TB
 | `include/carbide/kv_cache.hpp` | 333 | `PagedKVCache`, `GDNStatePool`, `GDNVerifySlots` |
 | `include/carbide/l0_graph.hpp` | 155 | `MutableDecodeArgs`, `VerifyParams`, `DecodeGraphCapture` |
 | `include/carbide/mtp.hpp` | 140 | `TransformerLayerWeights`, `GenerationStats`, `MTPHeadWeights` |
-| `include/carbide/kernels.hpp` | 608 | Backend-neutral op API, `MoELayerDeviceTable`, ESIMD launcher declarations |
-| `include/carbide/engine.hpp` | 265 | `QwenModelWeights`, `SelfTestReport`, `QwenEngine` + all scratch pointers |
-| `include/carbide/tokenizer.hpp` | 67 | GPT-2 byte-level BPE, Qwen chat template, `<tool_call>` parser |
+| `include/carbide/kernels.hpp` | 626 | Backend-neutral op API, `MoELayerDeviceTable`, ESIMD launcher declarations |
+| `include/carbide/engine.hpp` | 279 | `QwenModelWeights`, `SelfTestReport`, `QwenEngine` + scratch and PLE-prefetch state |
+| `include/carbide/tokenizer.hpp` | 80 | GPT-2 byte-level BPE, Qwen chat template, `<tool_call>` parser, `special_token_ids()` |
 | `include/carbide/profiler.hpp` | 424 | `DiagnoseLevel`, `DiagPhase`, 21 `DiagOp` buckets, text/JSON report |
 | `include/carbide/http_server.hpp` | 24 | `ServerConfig`, `run_http_server` |
 | `src/gguf/gguf_loader.cpp` | 658 | mmap parser, config extraction, reference dequant/quant codecs |
 | `src/quant/repacker.cpp` | 1130 | layout packing, fused SwiGLU/QKV, `.b60w4` v2 I/O, GGUF→container |
-| `src/runtime/qwen_engine.cpp` | 2951 | loaders, scratch sizing, layer pipeline, graphs, MTP, prefix reuse, sampling |
+| `src/runtime/qwen_engine.cpp` | 3123 | loaders, scratch sizing, layer pipeline, graphs, MTP, FR-Spec draft head, PLE prefetch, prefix reuse |
 | `src/runtime/tokenizer.cpp` | 361 | BPE merges, chat render, tool-call extraction |
 | `src/runtime/selftest.cpp` | 410 | 10 numerical checks against dequantized fp32 |
 | `src/kernels/cpu/cpu_kernels.cpp` | 1558 | portable exact-layout backend (compiled only without SYCL) |
-| `src/kernels/esimd/qwen_esimd_b60.cpp` | 1644 | 256-GRF DPAS GEMMs, grouped batched MoE |
-| `src/kernels/esimd/qwen_decode_esimd_b60.cpp` | 1274 | 128-GRF Split-K decode GEMVs, grouped MoE decode |
-| `src/kernels/esimd/qwen_fused_ops_b60.cpp` | 2097 | op dispatch, norm/RoPE/attention, MoE router, sampling, GDN, HC, PLE |
+| `src/kernels/esimd/qwen_esimd_b60.cpp` | 1646 | 256-GRF DPAS GEMMs, grouped batched MoE |
+| `src/kernels/esimd/qwen_decode_esimd_b60.cpp` | 1559 | 128-GRF Split-K decode GEMVs, batched no-split kernels, grouped MoE decode |
+| `src/kernels/esimd/qwen_fused_ops_b60.cpp` | 2316 | op dispatch, norm/RoPE/attention, MoE router, sampling, GDN, HC, PLE |
 | `src/server/http_server.cpp` | 397 | blocking HTTP/1.1 with chunked SSE |
 | `src/main.cpp` | 754 | CLI, GGUF sanity check, hardware benchmark |
 | `tests/test_carbide.cpp` | 428 | 9-test CTest executable |
@@ -131,7 +133,7 @@ Every packed matrix is stored as 16-column micro-tiles whose lane index is the *
 | `W4A8_B60_VNNI4_G32/G128` | 256 | `[N/16, K/32, 8(d), 16(n), 2]`, signed nibbles | 0.5625 / 0.515625 | `repack_w4_to_b60_vnni4` only |
 | `Q6_K_B60_VNNI2` | 128 + 64 | low plane `[8(d),16(n)]`, high plane `[4(q),16(n)]`; value `(lo \| hi<<4) - 32`, G=16 | 0.875 | GGUF Q6_K (lossless) |
 | `Q8_0_B60_VNNI2` | 256 | `[16(k_in),16(n)]` bytes per 16×16 tile, G=32 | 1.0625 | GGUF Q8_0 (lossless) |
-| `Q8_0_B60_VNNI4` | 512 | `[8(d),16(n),4]`, K_STEP=32 | 1.0625 | INT8 DPAS repacker |
+| `Q8_0_B60_VNNI4` | 512 | `[8(d),16(n),4]`, K_STEP=32 | 1.0625 | `repack_q8_0_to_b60_vnni4` only |
 | `F16`, `F32`, `FP8_E4M3FN` | — | flat row-major `[N, K]` | 2 / 4 / 1 | norms, router, 1-D tensors |
 
 `select_dispatch_regime(M, allow_w4a8)` maps batch size to `DECODE_SPLIT_K` (M≤1), `SMALL_BATCH_DPAS` (M<8), `PREFILL_W4A16_DPAS` (M<32 or W4A8 disabled), `PREFILL_W4A8_DPAS` (M≥32). This enum is descriptive; the actual per-op branching lives in `kernels::linear_forward`. `select_split_k(N, K, G)` derives a power-of-two split in `{2,4,8,16}` over `K/G` groups targeting ≥1024 threads across 160 XVEs, and shrinks when there are too few groups.
@@ -199,7 +201,7 @@ Conversion policy in the universal dispatcher:
 - **IQ4_XS → W4 g128** (0.53125 B/w) rather than g32, to preserve the Stack-A budget.
 - F16/BF16/F32 → dense F16.
 
-`.b60w4` container (`B60W4_MAGIC 0x0000003457303642`, version 2): fixed `B60W4Header`, a `B60W4ExtV2` extension (GDN/HC/PLE dims, `kv_quant`, tokenizer offset/length), a tensor directory of `B60W4TensorEntry` + name, then 4 KiB-aligned blobs (data, data_hi, scales, szps). `save_b60w4_container()` writes the directory first, then backfills exact aligned offsets; `load_b60w4_container()` optionally returns the tokenizer blob. `convert_gguf_to_b60w4()` fuses every `ffn_gate.weight`+`ffn_up.weight` pair into `blk.<l>.ffn_gate_up.b60`, expands 3-D expert tensors into per-expert `ffn_gate_up_exp.<e>.b60` / `ffn_down_exp.<e>.b60`, repacks every other 2-D quantized tensor, copies 1-D tensors raw, and serializes tokens/merges into the tokenizer blob.
+`.b60w4` container (`B60W4_MAGIC 0x0000003457303642`, writer version 2): fixed `B60W4Header`, a `B60W4ExtV2` extension (GDN/HC/PLE dims, `kv_quant`, tokenizer offset/length), a tensor directory of `B60W4TensorEntry` + name, then 4 KiB-aligned blobs (data, data_hi, scales, szps). `save_b60w4_container()` writes the directory first, then backfills exact aligned offsets; `load_b60w4_container()` accepts v1 and v2 and optionally returns the tokenizer blob. `convert_gguf_to_b60w4()` fuses every `ffn_gate.weight`+`ffn_up.weight` pair into `blk.<l>.ffn_gate_up.b60`, expands 3-D expert tensors into per-expert `ffn_gate_up_exp.<e>.b60` / `ffn_down_exp.<e>.b60`, repacks every other 2-D quantized tensor, copies 1-D tensors raw, and serializes tokens/merges into the tokenizer blob.
 
 ## Memory and state
 
@@ -269,21 +271,27 @@ Exact conditions, in file order:
 | | `M > 1` | `launch_qwen_w4a16_gemm_b60<128>` |
 | `W4A8_*` | any `M` | quantize activation row on device (16-wide `hmax(abs)`, clamp ±127), then `launch_qwen_w4a8_gemm_b60<G>` |
 | `Q6_K_B60_VNNI2` | `M == 1 && N ≥ 16384` | `launch_qwen_q6k_decode_nosplit_b60` |
+| | `2 ≤ M ≤ 4 && N ≥ 16384` | `launch_qwen_q6k_decode_nosplit_batch_b60` |
 | | `M == 1 \|\| N < 32` | per-row `launch_qwen_q6k_decode_splitk_b60<8>` |
 | | else | `launch_qwen_q6k_gemm_b60` |
 | `Q8_0_B60_VNNI2` | `M == 1 && N ≥ 16384` | `launch_qwen_q8_0_decode_nosplit_b60` |
-| | `M == 1 \|\| N < 16 \|\| (M > 8 && N < 32)` | per-row split-K, factor 32 when `N ≤ 256 && K ≥ 1024`, 16 when `N ≤ 1024 && K ≥ 2048`, else 8 |
+| | `2 ≤ M ≤ 4 && N ≥ 16384` | `launch_qwen_q8_0_decode_nosplit_batch_b60` |
+| | `M == 1` | split-K, factor 32 when `N ≤ 256 && K ≥ 1024`, 16 when `N ≤ 1024 && K ≥ 2048`, else 8 |
+| | `M > 1 && (N < 16 \|\| (M > 8 && N < 32))` | `launch_qwen_q8_0_narrow_batch_b60` (one launch for all rows) |
 | | else | `launch_qwen_q8_0_gemm_b60` |
 | `F16` | `M == 1` | `launch_qwen_f16_decode_splitk_b60<8>` |
-| | else | naive 2-D `parallel_for` over `(M, N)` |
+| | `M > 1 && K % 32 == 0` | 4-row × 32-wide register tile, one work item per (4-row block, N) |
+| | else | 16-wide scalar-row kernel |
 
 W4A8 activation scratch uses `ctx_.w4a8_a_i8/a_sc` when `M·K ≤ w4a8_cap_elems` and `M ≤ w4a8_cap_rows`; otherwise it allocates `malloc_device`, waits, and frees. `fused_swiglu_forward` always uses split-K 8 at `M == 1` and the 256-GRF DPAS GEMM otherwise.
+
+The three batched kernels exist because MTP verification is always `M = 2..4`: `_nosplit_batch` variants keep four register accumulators and load each weight tile once for all rows, `_narrow_batch` handles `N < 16` projections (`hc_inject` N=4, `ssm_alpha/beta`) with SK=16, ceil(N/16) tiles and a masked tail store.
 
 ### Prefill GEMM (256-GRF)
 
 `launch_qwen_w4a16_gemm_b60<G>`: grid `(N/32, ceil(M/16))`, one work item per tile, `grf_size<256>`, four `xmx::dpas<8,8,float>` accumulators covering a 16×32 output tile (`acc00/acc01` for rows 0–7 at N tiles 0/1, `acc10/acc11` for rows 8–15). Weights stream through L1 (`load_stream`, 64 B aligned, 128 B tiles), activations stay cached (`load_cached`), and the next group's weight tile is prefetched 1 step ahead (`prefetch_stream`, L1 streaming + L2 uncached). Bias and residual are added before the FP16 store.
 
-When `M ≤ 8 && K/G ≥ 4`, it switches to a 128-GRF split-K path: `SPLIT_K` threads per 16-column N tile (`SK = 8` if `N ≤ 2048 && groups ≥ 8`, else 4), `RC = 8` rows, groups partitioned across threads, per-thread accumulators staged into SLM (`SK × RC × 16` floats) and reduced by thread 0. This is the MTP verify workhorse.
+When `M ≤ 8 && K/G ≥ 4`, it switches to a 128-GRF split-K path: `SPLIT_K` threads per 16-column N tile (`SK = 8` if `N ≤ 2048 && groups ≥ 8`, else 4), `RC = 8` rows, groups partitioned across threads, per-thread accumulators staged into SLM (`SK × RC × 16` floats) and reduced by thread 0. This is the MTP verify workhorse for W4 projections.
 
 ### Decode Split-K (128-GRF)
 
@@ -293,15 +301,23 @@ When `M ≤ 8 && K/G ≥ 4`, it switches to a 128-GRF split-K path: `SPLIT_K` th
 
 ### Fused RMSNorm
 
-`nd_range(M*16, 16)`: 16 ESIMD threads per token, each striding `H/16` 16-wide chunks, accumulating `sum(x²)` into SLM, one barrier, then a block-load reduce. Weight is applied with `+1.0` when `zero_centered`. If `Y_i8_out` is non-null the kernel also emits a per-token absmax scale and int8 row, so the W4A8 path needs no separate quantize pass.
+`nd_range(M*16, 16)`: 16 ESIMD threads per token, each striding `H/16` 16-wide chunks, accumulating `sum(x²)` into SLM, one barrier, then a block-load reduce. Weight is applied with `+1.0` when `zero_centered`. If `Y_i8_out` is non-null the kernel also emits a per-token absmax scale and int8 row (second barrier for the absmax reduce), so the W4A8 path needs no separate quantize pass.
 
 ### QK-norm + RoPE + KV write
 
-One work item per `(token, head)` over `H_q + H_kv` (plain `parallel_for`, not ESIMD). Q and K get per-head RMSNorm (when `has_qk_norm`), then rotary over `rot_dim = D · partial_rotary_factor` with YaRN position scaling (`pos / yarn_factor` past `yarn_orig_ctx`). KV-head threads then quantize and write both K and V into the cache in the configured mode. Q never leaves the QKV buffer.
+The common shapes (`D ∈ {64,128,256}` and `rot_dim/2 % 16 == 0`) run a vectorized ESIMD kernel, one work item per `(token, head)` over `H_q + H_kv`:
+
+1. Load the whole head into a `simd<float, D>` register.
+2. Per-head RMSNorm (weight vector plus `+1.0` for zero-centered) entirely in registers.
+3. RoPE in register lanes: `angle = pos' · exp(-2·(i+lane)·log θ / rot_dim)` for each 16-wide half-rotary chunk, with `pos' = pos / yarn_factor` past `yarn_orig_ctx`, then ESIMD `cos`/`sin` and the two-half rotation; partial rotary leaves the tail untouched.
+4. Store rotated Q/K back into the QKV buffer.
+5. KV-head threads additionally load V, compute a vectorized absmax for K and V, convert with `rnde` and write the cache in FP16, K8V8 or K8V4 — including the K8V4 nibble pack, done 16 lanes at a time with `(even & 0x0F) | (odd << 4)`; the scale is one `half` per head per position.
+
+The scalar SYCL fallback (used for other `D` or unaligned `half_rot`) walks the same steps elementwise.
 
 ### GQA attention
 
-Compile-time `D ∈ {64,128,256}` ESIMD path for **all** `M ≥ 1`: grid `(M, H_q × SPLIT_T)` with `SPLIT_T = 8` threads per query head scanning strided KV positions under online softmax (`m_stat`, `l_stat`, `o_acc` in registers), then an SLM merge (`max` across splits, rescale, sum, divide). Q is loaded through an arbitrary `q_row_stride`, so a fused QKV buffer is read in place. Handles FP16, K8V8 and K8V4. Any other `D` falls back to a scalar online-softmax path supporting `D ≤ 256`.
+Compile-time `D ∈ {64,128,256}` ESIMD path for **all** `M ≥ 1`: grid `(M, H_q × SPLIT_T)` with `SPLIT_T = 8` threads per query head scanning strided KV positions under online softmax (`m_stat`, `l_stat`, `o_acc` in registers), then an SLM merge (`max` across splits, rescale, sum, divide). K/V are loaded in 32- or 64-element blocks (four 16-wide dot products per block, 16 nibbles per K8V4 byte pair), which halves the load instruction count versus the 16-wide version. Q is loaded through an arbitrary `q_row_stride`, so a fused QKV buffer is read in place. Any other `D` falls back to a scalar online-softmax path supporting `D ≤ 256`.
 
 ### MoE
 
@@ -343,10 +359,10 @@ Used by `--benchmark`, `--serve` without `--model`, `--diagnose` without `--mode
 1. Open the main GGUF, optional `--mtp-model`, optional `--ple-gguf`. A PLE table is mmapped on the host and `madvise(MADV_RANDOM)` is applied to the table range (plus a detached `MADV_WILLNEED` walk on Linux unless `--strict-vram`), because random 128 KB readahead on a 70 GB table destroys decode.
 2. `extract_model_config()`; `max_seq_len` = override or capped at 131072; apply `mtp_depth_override`; store `strict_vram`.
 3. `tokenizer_.load_from_gguf()` — real BPE, else 256-token byte fallback.
-4. Weight arena is sized from the *sum of raw GGUF tensor bytes*: exclude MTP tensors when `mtp_depth == 0`, add standalone MTP tensor bytes (minus duplicate `output.weight` / `token_embd.weight`), subtract `token_embd` when it will live on the host, multiply by 1.10, add 64 MiB, and clamp to 22300 MiB.
+4. Weight arena is sized from the *sum of raw GGUF tensor bytes*: exclude MTP tensors when `mtp_depth == 0`, add standalone MTP tensor bytes (minus duplicate `output.weight` / `token_embd.weight`), subtract `token_embd` when it will live on the host, add `32768 · H` bytes when a draft head is expected, multiply by 1.10, add 64 MiB, and clamp to 22300 MiB.
 5. **token_embd**: when `output.weight` exists (untied), the repacked embedding goes into `host_embd_arena` and `token_embd_on_host = true`; otherwise it is uploaded to device. lm_head is `output.weight`, or the tied embedding matrix.
 6. Per layer, in order: norms (falling back from `attn_norm`/`ffn_norm` to `hc_*_norm`), HC weights, PLE weights, attention/GDN projections, QK norms, FFN/MoE, then `build_moe_device_table`.
-7. Optional MTP head, then `init_scratch_and_kv()`, then the 22.5 GiB VRAM guard (warn, or fail when `strict_vram`).
+7. Optional MTP head and FR-Spec draft head, then `init_scratch_and_kv()`, then the 22.5 GiB VRAM guard (warn, or fail when `strict_vram`).
 
 Notable tensor-shape handling in this loader:
 
@@ -362,10 +378,19 @@ Source is the main GGUF or `--mtp-model`; names are probed as `mtp.*`, `blk.<L>.
 
 - `enorm`, `hnorm` (length `hc·H` when the tensor is that wide), `eh_proj`, `output_norm` (falls back to `final_norm`).
 - **Full block**: the whole block becomes a `TransformerLayerWeights`, forced to `QWEN_SPARSE_ATTN`/`STANDARD_GQA` (never GDN), with dense FFN or expert arrays + shared expert; `build_moe_device_table` runs for it, and `mtp_kv_layer_idx_ = cfg.num_kv_layers()` appends one KV layer after the main model.
-- **Qwen4 HC**: `nextn.hc_head_norm/down/up` load when present; HC trunk weights are loaded with the same down/inject fusion logic.
+- **Qwen4 HC**: `nextn.hc_head_norm/down/up` load when present; HC trunk weights use the same down/inject fusion logic.
 - MTP routed experts are kept in W4 g32; a Q8_0 down expert is re-quantized to Q4_K.
-- `mtp.has_draft_lm_head` is deliberately forced to `false`: drafts score the full `lm_head`, so every token id (including EOS and ids above 32767) stays reachable. The reduced-vocab proposal-head fields still exist in `MTPHeadWeights` but nothing enables them.
 - Incomplete tensors disable the head with a warning.
+
+### FR-Spec draft head
+
+When a full MTP head is loaded, `vocab_size > 32768`, and `H % 256 == 0`, the engine also builds a reduced draft head (`mtp.draft_lm_head`) of exactly 32768 rows:
+
+1. `tokenizer_.special_token_ids()` (EOS, BOS, `<|im_end|>`, `<|im_start|>`, `<|endoftext|>`, `<think>`/`</think>`, `<tool_call>` tags) are pinned first, guaranteeing every chat/stop token stays reachable.
+2. Remaining slots are filled with the lowest BPE ids — Qwen BPE assigns the highest-frequency merges the lowest ranks.
+3. Each selected row of the main GGUF's `output.weight` (or `token_embd.weight` when tied) is dequantized (Q6_K/Q8_0/Q4_K, else generic) and re-quantized to W4 g32 into `draft_lm_head`; `draft_to_full[32768]` maps draft indices back to full-vocabulary ids.
+
+Drafting then runs `argmax_f16` over 32768 columns instead of the full vocabulary (~10× less weight traffic per draft step) while verification still scores the full head, so acceptance is unaffected by the pruning. The arena estimate reserves `32768 · H` bytes for it (1 B/weight, deliberately above the 0.625 B/w actual).
 
 ### `init_from_b60w4(path)`
 
@@ -373,7 +398,7 @@ Loads the container, sizes the arena from payload sizes, uploads every payload, 
 
 ## Scratch and KV sizing
 
-`init_scratch_and_kv()` derives `chunk = min(chunked_prefill_size, max_seq_len)`, widens `qkv_d`/`q_d` to the largest fused or gate-expanded projection present in the trunk *and* the MTP layer, and sizes one arena for `kv + gdn + activations`. It then resets all three graphs and the prefix cache.
+`init_scratch_and_kv()` derives `chunk = min(chunked_prefill_size, max_seq_len)`, widens `qkv_d`/`q_d` to the largest fused or gate-expanded projection present in the trunk *and* the MTP layer, and sizes one arena for `kv + gdn + activations`. It then resets all three graphs, the prefix cache, the PLE row cache (re-allocated at 32768 entries when a PLE table exists with `head_dim == 128`), and `ple_prefetch_count_`.
 
 | Buffer group | Contents |
 |---|---|
@@ -384,7 +409,7 @@ Loads the container, sizes the arena from payload sizes, uploads every payload, 
 | MoE | `buf_moe_r_` `[chunk, E]`, `buf_moe_tmp_`, `buf_topk_id_` (+16 pad for 16-wide block loads), `buf_topk_w_` `[chunk, top_k+1]`, plus `MoEBatchedScratch` (`e_pad = max(256, E+16)` counts/offsets/active arrays, `sorted_pair_idx`, `inter_buf`, `pair_out`) |
 | HC | `buf_hc_R_`, `buf_hc_xn_`, `buf_hc_lo_`, `buf_hc_gate_`, `buf_hc_inj_`, `buf_shexp_out_` |
 | GDN | `buf_gdn_alpha_/beta_` (host-initialized 0.95 / 0.10), `buf_gdn_z_`, `buf_gdn_al_h_`, `buf_gdn_be_h_`, `buf_gdn_conv_` |
-| PLE | `buf_ple_emb_`, `buf_ple_key_`, `buf_ple_val_`, `buf_ple_hist_`, `buf_ple_hist_ckpt_`, `buf_ple_tmp_` |
+| PLE | `buf_ple_emb_`, `buf_ple_key_`, `buf_ple_val_`, `buf_ple_hist_`, `buf_ple_hist_ckpt_`, `buf_ple_tmp_`; host `ple_row_cache_` (32768 × 128 `half_t` direct-mapped, ≈8.6 MiB) and `ple_prefetch_futs_/toks_/count_` |
 | MTP | `buf_mtp_h_` (`H` or `hc·H`), `buf_mtp_h_ckpt_`, `buf_mtp_eh_` (`64·hc·2H`), `buf_mtp_tmp_` |
 | selection | `buf_argmax_val_/idx_` `[256]`, `buf_argmax_out_` `[1]`, `buf_verify_tokens_` `[16]`, `dev_verify_params_` |
 | presence | `buf_seen_tokens_`, `buf_seen_tokens_ckpt_`, `buf_seen_tok_tmp_` |
@@ -463,7 +488,8 @@ sequenceDiagram
     participant D as mtp_draft_next
     participant V as forward_batch_sampled
     G->>D: draft k tokens from buf_mtp_h_
-    D-->>G: ids from device argmax over lm_head
+    G->>G: async PLE prefetch for cur + drafts
+    D-->>G: ids from device argmax over draft lm_head
     G->>V: verify [cur, d1..dk] at pos
     V-->>G: k+1 target ids (M*4 bytes)
     G->>G: accept matching prefix, emit bonus/corrected token
@@ -471,9 +497,10 @@ sequenceDiagram
 ```
 
 - Eligibility: `eff_mtp > 0`, `mtp_head.enabled`, `max_new_tokens > 1`. `eff_mtp` is the per-request override or `cfg.mtp_depth`.
-- `mtp_draft_next(token, mtp_pos, h_state_inout)` has three bodies: Qwen4 4-stream HC (`enorm`+`stream_rmsnorm(h)` → per-branch `eh_proj` at `M = hc` → full HC attention+MoE block → `hc_head_*` or the output-HC collapse), a plain full transformer block, and the FFN-only fallback. It finishes with `argmax_f16` over the draft head and maps through `draft_to_full` when a reduced head exists (it does not today).
+- `mtp_draft_next(token, mtp_pos, h_state_inout)` has three bodies: Qwen4 4-stream HC (`enorm`+`stream_rmsnorm(h)` → per-branch `eh_proj` at `M = hc` → full HC attention+MoE block → `hc_head_*` or the output-HC collapse), a plain full transformer block, and the FFN-only fallback. It finishes with `argmax_f16` over the draft head (32768 columns when FR-Spec is active) and maps through `draft_to_full`.
 - Drafts run the graph only when `h_state_inout == buf_mtp_h_`; other callers (prefix prefill) execute eagerly.
-- Verification uses `forward_batch_sampled(..., use_spec_slots=true)` with `M = k_draft + 1`.
+- **PLE overlap**: before drafting, `generate_with_stats` starts `start_ple_prefetch_slot(0, cur, …)` and one slot per drafted token, each running the n-gram lookup + row dequantize on a `std::async` worker into `host_ple_emb_[slot]`. `prepare_ple_embeddings` consumes the futures when the verified token ids match (`ple_prefetch_count_ == M`, ids equal), otherwise it drains and recomputes synchronously. `compute_ple_row_into` uses the direct-mapped `ple_row_cache_` for IQ4_NL rows (single-threaded path only).
+- Verification uses `forward_batch_sampled(..., use_spec_slots=true)` with `M = k_draft + 1`; the batched Q6_K/Q8_0 no-split kernels make that one verification pass read each lm_head tile once for all 2–4 rows.
 - Acceptance compares target `d` against draft `d+1`; the first mismatch becomes the corrected token, and a full match emits the bonus token at index `k`.
 - Commit: copy the accepted hidden state (HC-aware: `buf_hc_R_[accepted]`, or `buf_x_norm_`/`buf_x_[accepted]`), advance `pos` by `accepted+1`, set `kv_cache_.seq_len` and `mtp_kv_seq_len_`, and set `committed_slot = spec_slot(accepted)` — O(1) rollback of the GDN ring.
 - Committed ids are fed to `mark_seen_host_tokens` when `presence_penalty > 0`.
@@ -588,22 +615,27 @@ Real-model coverage comes from `--sanity-gguf`, which pulls actual Q4_K/Q6_K/Q8_
 
 `cpu_kernels.cpp` is compiled only when `CARBIDE_USE_SYCL` is undefined. It reads the *same* packed layouts, so it is both the portable runtime and the on-GPU oracle. `w4_vnni2_linear_cpu` reproduces the ESIMD factored dequant exactly: per group it accumulates `acc_q[lane] += x·q`, then `acc_total += acc_q·sc + x_sum·szp`. Q6_K applies `(acc_q - 32·x_sum)·sc`. Q8_0 multiplies tile accumulators by the per-group scale. W4A8 re-quantizes the activation row to int8 with per-row absmax and accumulates `int32` dot products before scaling. `moe_grouped_batched_forward` mirrors the GPU pipeline in scalar code (histogram, prefix sum, compaction, per-expert gather, reduce). `sample_token_f16` caps top-k at 64 like the GPU path; `sample_token()` (engine) does not.
 
+`linear_forward` on CPU handles `W4_B60_VNNI2_G32/G128`, `Q6_K_B60_VNNI2`, `Q8_0_B60_VNNI2`, the two `W4A8_*` formats and `F16`; anything else (including `Q8_0_B60_VNNI4`) falls through and writes nothing.
+
 ### Qwen4 extras as implemented
 
 - **Hyper-connections**: `qwen4_hc_broadcast` replicates the embedding into `hc` branches. `qwen4_hc_stream_rmsnorm` normalizes each branch with its own `[hc·H]` weight slice. `qwen4_hc_silu_up_mix` normally runs `silu(lo/hc) → up → sigmoid(gate)·xn → Σ/hc` in one launch (Q8 fast path for `M ≤ 4, hc == 4`), else falls back to `hc_silu_div → linear → hc_mix`. `qwen4_hc_write` adds `block_out · (2·sigmoid(inject/hc))` per branch. The separate `qwen4_fused_hyperconn_rmsnorm` (FP8 branches) is implemented but unused.
-- **GDN full step**: `qwen4_gdn_step_full` is the real path whenever the SSM tensors exist. Stage 1 fuses conv1d(4)+SiLU+per-head L2 norm in one ESIMD kernel with conv state laid out as `[3, C]` for coalesced 64 B traffic; stage 2 is a single-pass delta rule over `S` (`S ← dec·S`, `δ = (v − Sᵀk)·β`, `S += δkᵀ`, `o = Sᵀq`) followed by `RMSNorm(o)·ssm_norm·sigmoid(z)`, 32 threads per head. `dec = exp(softplus(alpha + dt_bias)·ssm_a)`. All variants accept `src_slots`/`dst_slots` plus slot strides for ring addressing; without them they operate on the base pointer. The `D == 128 && d_conv == 4` case is specialized; a generic scalar-shape path covers other sizes.
+- **GDN full step**: `qwen4_gdn_step_full` is the real path whenever the SSM tensors exist. Stage 1 fuses conv1d(4)+SiLU+per-head L2 norm in one ESIMD kernel with conv state laid out as `[3, C]` for coalesced 64 B traffic; stage 2 is a single-pass delta rule over `S` (`S ← dec·S`, `δ = (v − Sᵀk)·β`, `S += δkᵀ`, `o = Sᵀq`) followed by `RMSNorm(o)·ssm_norm·sigmoid(z)`, 32 threads per head. `dec = exp(softplus(alpha + dt_bias)·ssm_a)`. All variants accept `src_slots`/`dst_slots` plus slot strides for ring addressing; without them they operate on the base pointer. The `D == 128 && d_conv == 4` case is specialized; a generic path covers other shapes.
 - **QSA**: `qwen4_qsa_unpack_qkv` splits interleaved `[q(D), gate(D)]` rows and appends K/V; `qwen4_qsa_apply_gate` multiplies attention output by `sigmoid(gate)`. `qwen4_qsa_indexer_topk` exists in both backends (tested) but the engine never calls it.
-- **PLE**: `prepare_ple_embeddings` maintains a 2-token rolling history, cuts on `ple_eos_token_id`, and for each `(n = 2..ngram_size, head)` computes `mixed = ⊕_{k<n} ctx[k]·multiplier[k]`, maps it into `ple_head_vocab_sizes[h]` + `ple_head_offsets[h]`, and dequantizes that table row (IQ4_NL or F16/BF16/F32) on the host into `buf_ple_emb_`. `qwen4_ple_postops` then does per-branch key/query RMSNorm, signed-sqrt dot → sigmoid gate, gated value RMSNorm with `norm_conv`, a dilated causal conv over `(d_conv-1)·ngram_size` history, and a residual add into `R` — batched over all M tokens in two launches.
+- **PLE**: `prepare_ple_embeddings` consumes prefetched rows or calls `compute_ple_row_into` per token; both maintain the 2-token rolling history, cut on `ple_eos_token_id`, and for each `(n = 2..ngram_size, head)` compute `mixed = ⊕_{k<n} ctx[k]·multiplier[k]`, map it into `ple_head_vocab_sizes[h]` + `ple_head_offsets[h]`, and dequantize that table row (IQ4_NL or F16/BF16, host-side). `qwen4_ple_postops` then runs three launches: per-branch key/query RMSNorm + signed-sqrt dot → sigmoid gate + gated value RMSNorm with `norm_conv` (128 threads per branch); a **fully parallel** 16-wide dilated FIR — each `(token, 16-lane chunk)` reads its taps from `normed_buf` or, for negative token indices, from the tail of `hist_state`; and a history advance by `M` tokens. No sequential token loop remains.
 
 ## Known gaps and quirks
 
-- `qwen4_qsa_indexer_topk` is implemented and tested but never invoked; QSA layers run dense GQA plus output gating, so sparse block selection is unused.
-- `mtp.has_draft_lm_head` is force-disabled; the reduced-vocabulary W4 proposal head described by `MTPHeadWeights` is dead code today.
+- `qwen4_qsa_indexer_topk` is implemented and tested but never invoked; QSA layers run dense GQA plus output gating.
+- `Q8_0_B60_VNNI4` has a repacker but no dispatcher case in either backend: on CPU it silently writes nothing, on GPU it is reinterpreted as F16. `repack_q8_0_to_b60_vnni4` is never called.
+- `repack_q8_0_to_b60_vnni4` and `repack_w4_to_b60_vnni4` are only reachable from tests or external callers; the GGUF path never produces W4A8, so `enable_w4a8_prefill` / `use_w4a8_prefill` is assigned and never read. `ExecContext::default_split_k` is likewise unused.
+- The FR-Spec draft head is built only from the **main** GGUF's `output.weight`/`token_embd.weight`, requires `vocab_size > 32768` and `H % 256 == 0`, and re-quantizes the selected rows to W4 g32 (lossy for a Q6_K/Q8_0 source).
+- PLE table rows assume 2 bytes per element unless the table is IQ4_NL (`row_bytes = h_dim·2`), so an F32 table would be mis-strided; `load_gguf_vec_as_fp16` also returns an empty vector for FP8. `ple_row_cache_` is only used by the single-threaded path, never by the async prefetch workers.
 - `.b60w4` loading binds only embeddings, attention projections and FFN. MoE experts written by `convert_gguf_to_b60w4` (`ffn_gate_up_exp.<e>.b60`, `ffn_down_exp.<e>.b60`), norms, GDN/HC/PLE tensors and the container's tokenizer blob are all ignored.
-- `ctx_.use_w4a8_prefill` is assigned from the config and never read; W4A8 is selected purely by a tensor's `W4A8_*` format. `ExecContext::default_split_k` is likewise unused.
 - GGUF integer metadata arrays larger than 64 entries are skipped, so any future metadata with a large int array would be invisible.
+- GDN kernels derive `C = 2·h_k·D + h_v·D` internally and take no QKV stride, so they assume the shared `buf_qkv_` row stride equals `C`; a config whose widest projection exceeds that would misread.
 - Prefix reuse is single-user and exact-match: no radix/tree, and a non-extending prompt forces a full re-prefill.
 - Batched MoE falls back to the per-token loop above 1024 experts or when scratch pointers are absent.
 - `forward_batch_logits` without spec slots (`ring_size == 1`) makes every token in a batch read/write the same GDN slot, so it is not a correct multi-token GDN path; only the MTP verify path (`chain_gdn`) chains slots.
-- The server handles one connection at a time; streaming adds no concurrency and never carries `tool_calls`.
+- The server handles one connection at a time; streaming adds no concurrency and never carries `tool_calls`. The tool-render path passes the entire request body as the `<tools>` block rather than the extracted `tools` array.
 - `llm-agent.md` describes deployment surface (`tools/deploy/...`) that does not exist in this tree.
