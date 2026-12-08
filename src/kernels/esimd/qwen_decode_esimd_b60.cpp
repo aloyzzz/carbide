@@ -414,7 +414,7 @@ void launch_qwen_w4a16_decode_nosplit_argmax_b60(
                 for (int lane = 0; lane < 16; ++lane) {
                     int idx = base_idx + lane;
                     if (idx < vocab_size) {
-                        t_sum += sycl::exp(acc_total[lane] - t_max);
+                        t_sum += sycl::exp(static_cast<float>(acc_total[lane]) - t_max);
                     }
                 }
             }
@@ -447,7 +447,7 @@ void launch_qwen_w4a16_decode_nosplit_argmax_b60(
                 for (int t = 0; t < 16; ++t) {
                     float v = vals[t];
                     if (v > -1e29f) {
-                        wg_sum += sums[t] * sycl::exp(v - wg_max);
+                        wg_sum += static_cast<float>(sums[t]) * sycl::exp(v - wg_max);
                     }
                 }
                 partial_sums[wg] = wg_sum;
@@ -1728,7 +1728,7 @@ void launch_qwen_q6k_decode_nosplit_batch_argmax_b60(
         }
 
         const int base_idx = n_tile * 16;
-        auto store_tok_slm = [&](int m_slot, const simd<float, 16>& acc) {
+        auto store_tok_slm = [&](int m_slot, const simd<float, 16>& acc) SYCL_ESIMD_FUNCTION {
             float t_max = -1e30f;
             int32_t t_idx = 0;
             if (n_tile < num_n_tiles) {
@@ -1750,7 +1750,7 @@ void launch_qwen_q6k_decode_nosplit_batch_argmax_b60(
                     #pragma unroll
                     for (int lane = 0; lane < 16; ++lane) {
                         int idx = base_idx + lane;
-                        if (idx < vocab_size) t_sum += sycl::exp(acc[lane] - t_max);
+                        if (idx < vocab_size) t_sum += sycl::exp(static_cast<float>(acc[lane]) - t_max);
                     }
                 }
                 slm_scatter<float, 1>(simd<uint32_t, 1>(static_cast<uint32_t>(6 * WG * 8) + static_cast<uint32_t>(lid) * 4u), simd<float, 1>(t_sum));
@@ -1787,7 +1787,7 @@ void launch_qwen_q6k_decode_nosplit_batch_argmax_b60(
                     #pragma unroll
                     for (int t = 0; t < 16; ++t) {
                         float v = vals[t];
-                        if (v > -1e29f) wg_sum += sums[t] * sycl::exp(v - wg_max);
+                        if (v > -1e29f) wg_sum += static_cast<float>(sums[t]) * sycl::exp(v - wg_max);
                     }
                     partial_sums[wg] = wg_sum;
                 }

@@ -962,10 +962,10 @@ void moe_grouped_batched_forward(
         scratch.sorted_pair_idx,
         M * top_k, num_experts);
 
-    // For M >= 4 (MTP verify & prefill), unbundle the shared expert from the routed grouped
-    // kernels to eliminate the 4x-32x row-count wave-tail straggler (shared expert has ALL M
-    // tokens vs ~1/routed at M=4..5), running it with our 29.5 us 128-GRF SK=8 / 2D DPAS GEMMs.
-    const bool split_shared_prefill = (M >= 4 && table.shared_bundled &&
+    // For large prefill chunks (M > 8), unbundle the shared expert from the routed grouped
+    // kernels to eliminate the 32x serial straggler (shared expert has ALL M tokens vs ~8/routed).
+    // At M <= 8 (MTP verify), keep it bundled so it overlaps with routed experts across all 160 XVEs.
+    const bool split_shared_prefill = (M > 8 && table.shared_bundled &&
                                        table.sh_gu_data != nullptr && table.sh_dn_data != nullptr &&
                                        table.gu_format == QuantFormat::W4_B60_SWIGLU_VNNI2_G32 &&
                                        table.group_size == 32);
@@ -2063,10 +2063,10 @@ void qwen4_gdn_step_full(
                         for (int c = 0; c < 128; c += 16) {
                             p_k.select<16, 1>(c) = block_load<float, 16>(pk_ptr + c);
                         }
-                        sv0 = sv0 * p_dec + p_d[0] * p_k;
-                        sv1 = sv1 * p_dec + p_d[1] * p_k;
-                        sv2 = sv2 * p_dec + p_d[2] * p_k;
-                        sv3 = sv3 * p_dec + p_d[3] * p_k;
+                        sv0 = sv0 * p_dec + static_cast<float>(p_d[0]) * p_k;
+                        sv1 = sv1 * p_dec + static_cast<float>(p_d[1]) * p_k;
+                        sv2 = sv2 * p_dec + static_cast<float>(p_d[2]) * p_k;
+                        sv3 = sv3 * p_dec + static_cast<float>(p_d[3]) * p_k;
                     }
                     // Write newly committed durable S ONCE back to GDDR6
                     #pragma unroll
@@ -2443,10 +2443,10 @@ void qwen4_gdn_specla_commit(
             for (int c = 0; c < 128; c += 16) {
                 p_k.select<16, 1>(c) = block_load<float, 16>(pk_ptr + c);
             }
-            sv0 = sv0 * p_dec + p_d[0] * p_k;
-            sv1 = sv1 * p_dec + p_d[1] * p_k;
-            sv2 = sv2 * p_dec + p_d[2] * p_k;
-            sv3 = sv3 * p_dec + p_d[3] * p_k;
+            sv0 = sv0 * p_dec + static_cast<float>(p_d[0]) * p_k;
+            sv1 = sv1 * p_dec + static_cast<float>(p_d[1]) * p_k;
+            sv2 = sv2 * p_dec + static_cast<float>(p_d[2]) * p_k;
+            sv3 = sv3 * p_dec + static_cast<float>(p_d[3]) * p_k;
         }
 
         #pragma unroll
