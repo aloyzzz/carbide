@@ -37,6 +37,7 @@ source /opt/intel/oneapi/setvars.sh
 ```
 
 ## CLI Usage
+Full command, flag, and HTTP API reference: [COMMANDS.md](COMMANDS.md).
 
 ```bash
 # Run startup numerical self-test (Q4_K, SwiGLU, Q6_K, Q8_0, W4A8)
