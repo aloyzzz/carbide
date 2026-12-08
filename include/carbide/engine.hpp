@@ -210,6 +210,7 @@ private:
     half_t*  buf_hc_lo_     = nullptr; // [max_chunk, hc_lr]
     half_t*  buf_hc_gate_   = nullptr; // [max_chunk, hc * H]
     half_t*  buf_hc_inj_    = nullptr; // [max_chunk, hc]
+    float*   buf_hc_rrms_   = nullptr; // [MAX_VERIFY_SPEC * hc] zero-copy HC rrms scalars
     half_t*  buf_gdn_z_     = nullptr; // [max_chunk, gdn_v_dim]
     half_t*  buf_gdn_al_h_  = nullptr; // [max_chunk, gdn_num_v_heads]
     half_t*  buf_gdn_be_h_  = nullptr; // [max_chunk, gdn_num_v_heads]

@@ -1387,6 +1387,7 @@ void QwenEngine::init_scratch_and_kv() {
         buf_hc_lo_     = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * hc_lo_cap);
         buf_hc_gate_   = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * hc_dim);
         buf_hc_inj_    = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * std::max(16, cfg.hc_count));
+        buf_hc_rrms_   = scratch_arena_.alloc<float>(static_cast<size_t>(MAX_VERIFY_SPEC) * std::max(1, cfg.hc_count));
         buf_shexp_out_ = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * H);
         buf_ple_emb_   = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * H);
         buf_ple_key_   = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * hc_dim);
@@ -1724,10 +1725,15 @@ void QwenEngine::run_layer_weights(
     {
         ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::HC_PRE_ATTN);
         if (lw.has_hc) {
-            kernels::qwen4_hc_stream_rmsnorm(ctx_, buf_hc_R_, lw.hc_attn_norm, buf_hc_xn_, M, H, cfg.hc_count, cfg.rms_norm_eps);
-            kernels::linear_forward(ctx_, buf_hc_xn_, lw.hc_attn_down, nullptr, buf_hc_lo_, M);
-            kernels::qwen4_hc_silu_up_mix(ctx_, buf_hc_xn_, buf_hc_lo_, lw.hc_attn_up, buf_x_norm_, buf_hc_gate_, M, H, cfg.hc_count, cfg.hc_lowrank, lw.hc_attn_down.N);
-            if (lw.hc_attn_inject.data) {
+            if (!lw.hc_attn_inject.data) {
+                kernels::qwen4_hc_pre_mix(
+                    ctx_, buf_hc_R_, lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up,
+                    buf_hc_xn_, buf_hc_rrms_, buf_hc_lo_, buf_x_norm_, buf_hc_gate_,
+                    M, H, cfg.hc_count, cfg.hc_lowrank, cfg.rms_norm_eps);
+            } else {
+                kernels::qwen4_hc_stream_rmsnorm(ctx_, buf_hc_R_, lw.hc_attn_norm, buf_hc_xn_, M, H, cfg.hc_count, cfg.rms_norm_eps);
+                kernels::linear_forward(ctx_, buf_hc_xn_, lw.hc_attn_down, nullptr, buf_hc_lo_, M);
+                kernels::qwen4_hc_silu_up_mix(ctx_, buf_hc_xn_, buf_hc_lo_, lw.hc_attn_up, buf_x_norm_, buf_hc_gate_, M, H, cfg.hc_count, cfg.hc_lowrank, lw.hc_attn_down.N);
                 kernels::linear_forward(ctx_, buf_hc_xn_, lw.hc_attn_inject, nullptr, buf_hc_inj_, M);
             }
         } else {
@@ -1863,10 +1869,15 @@ void QwenEngine::run_layer_weights(
     {
         ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::HC_PRE_FFN);
         if (lw.has_hc) {
-            kernels::qwen4_hc_stream_rmsnorm(ctx_, buf_hc_R_, lw.hc_ffn_norm, buf_hc_xn_, M, H, cfg.hc_count, cfg.rms_norm_eps);
-            kernels::linear_forward(ctx_, buf_hc_xn_, lw.hc_ffn_down, nullptr, buf_hc_lo_, M);
-            kernels::qwen4_hc_silu_up_mix(ctx_, buf_hc_xn_, buf_hc_lo_, lw.hc_ffn_up, buf_x_norm_, buf_hc_gate_, M, H, cfg.hc_count, cfg.hc_lowrank, lw.hc_ffn_down.N);
-            if (lw.hc_ffn_inject.data) {
+            if (!lw.hc_ffn_inject.data) {
+                kernels::qwen4_hc_pre_mix(
+                    ctx_, buf_hc_R_, lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up,
+                    buf_hc_xn_, buf_hc_rrms_, buf_hc_lo_, buf_x_norm_, buf_hc_gate_,
+                    M, H, cfg.hc_count, cfg.hc_lowrank, cfg.rms_norm_eps);
+            } else {
+                kernels::qwen4_hc_stream_rmsnorm(ctx_, buf_hc_R_, lw.hc_ffn_norm, buf_hc_xn_, M, H, cfg.hc_count, cfg.rms_norm_eps);
+                kernels::linear_forward(ctx_, buf_hc_xn_, lw.hc_ffn_down, nullptr, buf_hc_lo_, M);
+                kernels::qwen4_hc_silu_up_mix(ctx_, buf_hc_xn_, buf_hc_lo_, lw.hc_ffn_up, buf_x_norm_, buf_hc_gate_, M, H, cfg.hc_count, cfg.hc_lowrank, lw.hc_ffn_down.N);
                 kernels::linear_forward(ctx_, buf_hc_xn_, lw.hc_ffn_inject, nullptr, buf_hc_inj_, M);
             }
         } else {

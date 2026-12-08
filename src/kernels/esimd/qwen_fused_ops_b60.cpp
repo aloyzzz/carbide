@@ -1592,6 +1592,77 @@ void qwen4_hc_silu_up_mix(
     qwen4_hc_mix(ctx, xn, gate_scratch, mixed_out, M, H, hc);
 }
 
+void qwen4_hc_pre_mix(
+    ExecContext& ctx,
+    const half_t* R_in,
+    const half_t* w_norm,
+    const PackedWeightMatrix& W_down,
+    const PackedWeightMatrix& W_up,
+    half_t* xn_fallback,
+    float*  rrms_scratch,
+    half_t* lo_out,
+    half_t* mixed_out,
+    half_t* gate_scratch,
+    int M, int H, int hc, int hc_lr, float eps) {
+
+    if (M >= 2 && M <= 8 && hc == 4 && rrms_scratch != nullptr &&
+        W_down.format == QuantFormat::Q8_0_B60_VNNI2 &&
+        W_up.format == QuantFormat::Q8_0_B60_VNNI2 &&
+        (H % 32 == 0) && (hc_lr % 32 == 0) && (W_down.N % 16 == 0) &&
+        W_down.K == hc * H && W_up.K == hc_lr && W_up.N == hc * H) {
+
+        sycl::queue& q = *ctx.queue;
+        const auto* r_h = reinterpret_cast<const sycl::half*>(R_in);
+        const auto* w_h = reinterpret_cast<const sycl::half*>(w_norm);
+
+        // Stage 1: Zero-copy rrms scalars ONLY ([M, 4] floats = 80B instead of 80KB buf_hc_xn_!)
+        constexpr int WG_THREADS = 16;
+        const int chunks = H / 32;
+        sycl::nd_range<2> ndr({static_cast<size_t>(M * hc), static_cast<size_t>(WG_THREADS)}, {1, WG_THREADS});
+        q.parallel_for(ndr, [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+            slm_init<256>();
+            const int mc  = static_cast<int>(item.get_group(0));
+            const int tid = static_cast<int>(item.get_local_id(1));
+            const sycl::half* src = r_h + static_cast<size_t>(mc) * H;
+            simd<float, 32> acc(0.0f);
+            for (int k = tid; k < chunks; k += WG_THREADS) {
+                simd<float, 32> xv = block_load<sycl::half, 32>(src + k * 32);
+                acc += xv * xv;
+            }
+            float local_sq = sycl::ext::intel::esimd::reduce<float>(acc, std::plus<>{});
+            slm_scatter<float, 1>(simd<uint32_t, 1>(static_cast<uint32_t>(tid) * sizeof(float)), simd<float, 1>(local_sq));
+            barrier();
+            if (tid == 0) {
+                simd<float, WG_THREADS> all_sq = slm_block_load<float, WG_THREADS>(0);
+                float total_sq = sycl::ext::intel::esimd::reduce<float>(all_sq, std::plus<>{});
+                rrms_scratch[mc] = 1.0f / sycl::sqrt(total_sq / static_cast<float>(H) + eps);
+            }
+        });
+
+        // Stage 2: Fused RMSNorm + down_inject Q8_0 XMX DPAS (SK=32, RC=4/8, double-buffered)
+        launch_qwen4_hc_down_rmsnorm_q8_b60(
+            q, r_h, w_h, rrms_scratch,
+            reinterpret_cast<const int8_t*>(W_down.data),
+            reinterpret_cast<const sycl::half*>(W_down.scales),
+            reinterpret_cast<sycl::half*>(lo_out),
+            M, W_down.N, H, hc);
+
+        // Stage 3: Fused RMSNorm + SiLU + up_mix Q8_0 XMX DPAS (1-wave, RC=4/8, double-buffered)
+        launch_qwen4_hc_silu_up_mix_rmsnorm_q8_b60(
+            q, r_h, w_h, rrms_scratch,
+            reinterpret_cast<const sycl::half*>(lo_out),
+            reinterpret_cast<const int8_t*>(W_up.data),
+            reinterpret_cast<const sycl::half*>(W_up.scales),
+            reinterpret_cast<sycl::half*>(mixed_out),
+            M, H, hc, hc_lr, W_down.N);
+        return;
+    }
+
+    qwen4_hc_stream_rmsnorm(ctx, R_in, w_norm, xn_fallback, M, H, hc, eps);
+    linear_forward(ctx, xn_fallback, W_down, nullptr, lo_out, M);
+    qwen4_hc_silu_up_mix(ctx, xn_fallback, lo_out, W_up, mixed_out, gate_scratch, M, H, hc, hc_lr, W_down.N);
+}
+
 void qwen4_mtp_concat_eh(
     ExecContext& ctx,
     const half_t* emb_norm,

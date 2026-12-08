@@ -284,6 +284,22 @@ void qwen4_hc_silu_up_mix(
     half_t* gate_scratch,      // [M, hc * H] fallback scratch if M > 1 or non-Q8_0
     int M, int H, int hc, int hc_lr, int lo_stride = 0);
 
+// Zero-copy fused HC pre-block (M=2..8 B60 fast path):
+// Computes [M, hc] rrms scalars, fused RMSNorm+down Q8_0 DPAS (SK=32, RC=4/8),
+// and fused RMSNorm+SiLU+up_mix Q8_0 XMX DPAS directly from R_in without writing buf_hc_xn_!
+void qwen4_hc_pre_mix(
+    ExecContext& ctx,
+    const half_t* R_in,
+    const half_t* w_norm,
+    const PackedWeightMatrix& W_down,
+    const PackedWeightMatrix& W_up,
+    half_t* xn_fallback,
+    float*  rrms_scratch,
+    half_t* lo_out,
+    half_t* mixed_out,
+    half_t* gate_scratch,
+    int M, int H, int hc, int hc_lr, float eps);
+
 // GPU Two-Stage Argmax over FP16 logits [vocab_size] -> writes winning token ID to out_id[0]
 void argmax_f16(
     ExecContext& ctx,
@@ -689,6 +705,28 @@ void launch_qwen4_hc_silu_up_mix_q8_b60(
     const sycl::half* W_up_scales,
     sycl::half* Mixed_out,
     int H, int hc, int hc_lr, int M = 1, int lo_stride = 0);
+
+// Zero-copy fused HC Q8_0 XMX DPAS down & silu_up_mix (128-GRF, RC=4 for M<=4, RC=8 for M<=8)
+void launch_qwen4_hc_down_rmsnorm_q8_b60(
+    sycl::queue& q,
+    const sycl::half* R_in,
+    const sycl::half* w_norm,
+    const float* rrms,
+    const int8_t* W_i8,
+    const sycl::half* Scales,
+    sycl::half* C_out,
+    int M, int N, int H, int hc);
+
+void launch_qwen4_hc_silu_up_mix_rmsnorm_q8_b60(
+    sycl::queue& q,
+    const sycl::half* R_in,
+    const sycl::half* w_norm,
+    const float* rrms,
+    const sycl::half* Lo,
+    const int8_t* W_up_i8,
+    const sycl::half* W_up_scales,
+    sycl::half* Mixed_out,
+    int M, int H, int hc, int hc_lr, int lo_stride);
 
 // Raw cold-L2 GDDR6 streaming bandwidth probe (D32 256B L1:streaming L2:uncached)
 void launch_b60_raw_stream_bw_probe(

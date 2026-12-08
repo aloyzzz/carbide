@@ -1212,6 +1212,23 @@ void qwen4_hc_silu_up_mix(
     qwen4_hc_mix(ctx, xn, gate_scratch, mixed_out, M, H, hc);
 }
 
+void qwen4_hc_pre_mix(
+    ExecContext& ctx,
+    const half_t* R_in,
+    const half_t* w_norm,
+    const PackedWeightMatrix& W_down,
+    const PackedWeightMatrix& W_up,
+    half_t* xn_fallback,
+    float*  /*rrms_scratch*/,
+    half_t* lo_out,
+    half_t* mixed_out,
+    half_t* gate_scratch,
+    int M, int H, int hc, int hc_lr, float eps) {
+    qwen4_hc_stream_rmsnorm(ctx, R_in, w_norm, xn_fallback, M, H, hc, eps);
+    linear_forward(ctx, xn_fallback, W_down, nullptr, lo_out, M);
+    qwen4_hc_silu_up_mix(ctx, xn_fallback, lo_out, W_up, mixed_out, gate_scratch, M, H, hc, hc_lr, W_down.N);
+}
+
 void qwen4_mtp_concat_eh(
     ExecContext& /*ctx*/,
     const half_t* emb_norm,

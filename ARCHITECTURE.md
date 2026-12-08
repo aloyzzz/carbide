@@ -252,6 +252,7 @@ During MTP verify, `qwen4_gdn_step_full` holds all 4 rows of `S` (32 GRFs/thread
 | `moe_grouped_decode_forward` | M=1, two device launches |
 | `moe_grouped_batched_forward` | M>1, bucket-sorted grouped GEMMs |
 | `embedding_lookup`, `pack_qkv_rows` | table gather; Q/K/V row interleave |
+| `qwen4_hc_pre_mix` | zero-copy M=2..8 HC pre-block: `[M, 4]` `rrms` scalars + fused RMSNorm Q8_0 `down` (`SK=32`, `RC=4/8`) + 1-wave XMX DPAS `silu_up_mix` (no `buf_hc_xn_`) |
 | `argmax_f16`, `sample_token_f16`, `mark_seen_tokens` | device-side selection with presence penalty |
 | `linear_argmax_forward` | fused LM-head GEMV + WG SLM stage-1/stage-2 argmax (+ optional `max_prob` online softmax) |
 | `qwen4_gdn_specla_commit` | flush pending SpecLA rank-1 `(k, delta, dec)` updates into durable GDN state `S` |
@@ -293,7 +294,7 @@ The batched kernels serve MTP verification (`M = 2..6`): `_nosplit_batch` varian
 
 `launch_qwen_w4a16_gemm_b60<G>`: grid `(N/32, ceil(M/16))`, one work item per tile, `grf_size<256>`, four `xmx::dpas<8,8,float>` accumulators covering a 16×32 output tile (`acc00/acc01` for rows 0–7 at N tiles 0/1, `acc10/acc11` for rows 8–15). Weights stream through L1 (`load_stream`, 64 B aligned, 128 B tiles), activations stay cached (`load_cached`), and the next group's weight tile is prefetched 1 step ahead (`prefetch_stream`, L1 streaming + L2 uncached). Bias and residual are added before the FP16 store.
 
-When `M ≤ 8 && K/G ≥ 4`, it switches to a 128-GRF split-K path: `SPLIT_K` threads per 16-column N tile (`SK = 8` if `N ≤ 2048 && groups ≥ 8`, else 4), `RC = 8` rows, groups partitioned across threads, per-thread accumulators staged into SLM (`SK × RC × 16` floats) and reduced by thread 0. This is the MTP verify workhorse for W4 projections.
+When `M ≤ 8 && K/G ≥ 4`, `launch_qwen_w4a16_gemm_b60` and `launch_qwen_q8_0_gemm_b60` switch to 128-GRF split-K paths specialized for `RC = 4` (`M ≤ 4`) and `RC = 8` (`5 ≤ M ≤ 8`), with 256 B coalesced G=32 bursts, `SK = 32` for narrow Q8_0 (`N ≤ 512`), and explicit register double-buffering. Grouped MoE small-M kernels (`launch_moe_grouped_swiglu_b60`, `launch_moe_grouped_down_w4_b60`) likewise double-buffer streaming weight loads and coalesce G=32 down-projection loads into 256 B bursts.
 
 ### Decode Split-K (128-GRF)
 
