@@ -45,7 +45,15 @@ ESIMD_INLINE simd<T, N> load_stream(const T* ptr) {
         cache_hint_L2<cache_hint::uncached>,
         alignment<Align>
     };
-    return block_load<T, N>(ptr, props);
+    if constexpr (sizeof(T) == 1 && (N % 4) == 0) {
+        auto v32 = block_load<uint32_t, N / 4>(reinterpret_cast<const uint32_t*>(ptr), props);
+        return v32.template bit_cast_view<T>();
+    } else if constexpr (sizeof(T) == 2 && (N % 2) == 0) {
+        auto v32 = block_load<uint32_t, N / 2>(reinterpret_cast<const uint32_t*>(ptr), props);
+        return v32.template bit_cast_view<T>();
+    } else {
+        return block_load<T, N>(ptr, props);
+    }
 }
 
 template <typename T, int N, size_t Align = (sizeof(T) * N >= 64 ? 64 : 32)>
@@ -352,6 +360,105 @@ void launch_qwen_w4a16_fused_swiglu_gemm_b60(
     constexpr int TILES_PER_G = GROUP_SIZE / K_STEP_FP16;
     constexpr int M_TILE = 16;
     const int n_tiles = N_ff / 16;
+    const int k_tiles = K / K_STEP_FP16;
+    const int g_tiles = K / GROUP_SIZE;
+
+    // 128-GRF Split-K=8 fast path for small-batch M <= 8 (e.g. unbundled shared
+    // experts during MTP verify where N_ff=512 -> only 32 n_tiles in 256-GRF path).
+    if (M <= 8 && g_tiles >= 8) {
+        auto run_swiglu_sk8 = [&](auto rc_tag) {
+            constexpr int RC = decltype(rc_tag)::value;
+            constexpr int SK = 8;
+            sycl::nd_range<2> ndr(
+                sycl::range<2>(static_cast<size_t>(n_tiles), static_cast<size_t>(SK)),
+                sycl::range<2>(1, static_cast<size_t>(SK)));
+            sycl_exp::properties props_128grf{intel_exp::grf_size<128>};
+            q.parallel_for(ndr, props_128grf, [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+                constexpr uint32_t HALF_SLM = SK * RC * 16 * sizeof(float);
+                slm_init<2 * HALF_SLM>();
+
+                const int n_tile = static_cast<int>(item.get_group(0));
+                const int sk     = static_cast<int>(item.get_local_id(1));
+
+                const int g_per = (g_tiles + SK - 1) / SK;
+                const int g_beg = sk * g_per;
+                const int g_end = esimd_min(g_tiles, g_beg + g_per);
+
+                simd<float, RC * 16> acc_g(0.0f);
+                simd<float, RC * 16> acc_u(0.0f);
+
+                for (int g = g_beg; g < g_end; ++g) {
+                    const size_t meta_off = (static_cast<size_t>(n_tile) * g_tiles + g) * 32;
+                    simd<sycl::half, 32> sc_pair  = load_stream<sycl::half, 32, 64>(Scales_gu + meta_off);
+                    simd<sycl::half, 32> szp_pair = load_stream<sycl::half, 32, 64>(Szps_gu   + meta_off);
+
+                    simd<sycl::half, 16> sc_g  = sc_pair.select<16, 1>(0);
+                    simd<sycl::half, 16> sc_u  = sc_pair.select<16, 1>(16);
+                    simd<sycl::half, 16> szp_g = szp_pair.select<16, 1>(0);
+                    simd<sycl::half, 16> szp_u = szp_pair.select<16, 1>(16);
+
+                    #pragma unroll
+                    for (int kt_in_g = 0; kt_in_g < TILES_PER_G; ++kt_in_g) {
+                        const int kt    = g * TILES_PER_G + kt_in_g;
+                        const int k_off = kt * K_STEP_FP16;
+
+                        simd<sycl::half, RC * 16> a_tile(0);
+                        #pragma unroll
+                        for (int r = 0; r < RC; ++r) {
+                            if (r < M) {
+                                a_tile.template select<16, 1>(r * 16) = load_cached<sycl::half, 16, 32>(
+                                    X + static_cast<size_t>(r) * K + k_off);
+                            }
+                        }
+
+                        simd<uint8_t, 256> raw_gu = load_stream<uint8_t, 256, 64>(
+                            W_gu_packed + (static_cast<size_t>(n_tile) * k_tiles + kt) * 256);
+
+                        auto bg = unpack_w4_to_vnni2(raw_gu.select<128, 1>(0),   sc_g, szp_g);
+                        auto bu = unpack_w4_to_vnni2(raw_gu.select<128, 1>(128), sc_u, szp_u);
+
+                        acc_g = xmx::dpas<8, RC, float>(acc_g, bg, a_tile);
+                        acc_u = xmx::dpas<8, RC, float>(acc_u, bu, a_tile);
+                    }
+                }
+
+                const uint32_t slm_g_base = static_cast<uint32_t>(sk * RC * 16) * sizeof(float);
+                const uint32_t slm_u_base = HALF_SLM + slm_g_base;
+                #pragma unroll
+                for (int r = 0; r < RC; ++r) {
+                    if (r < M) {
+                        slm_block_store<float, 16>(slm_g_base + static_cast<uint32_t>(r * 16) * sizeof(float), acc_g.template select<16, 1>(r * 16));
+                        slm_block_store<float, 16>(slm_u_base + static_cast<uint32_t>(r * 16) * sizeof(float), acc_u.template select<16, 1>(r * 16));
+                    }
+                }
+                fence<fence_mask::local_barrier>();
+                barrier();
+
+                if (sk == 0) {
+                    #pragma unroll
+                    for (int r = 0; r < RC; ++r) {
+                        if (r < M) {
+                            simd<float, 16> gv = acc_g.template select<16, 1>(r * 16);
+                            simd<float, 16> uv = acc_u.template select<16, 1>(r * 16);
+                            #pragma unroll
+                            for (int s = 1; s < SK; ++s) {
+                                uint32_t off = static_cast<uint32_t>((s * RC + r) * 16) * sizeof(float);
+                                gv += slm_block_load<float, 16>(off);
+                                uv += slm_block_load<float, 16>(HALF_SLM + off);
+                            }
+                            simd<float, 16> out = (gv / (1.0f + exp(-gv))) * uv;
+                            block_store<sycl::half, 16>(
+                                Y_out + static_cast<size_t>(r) * N_ff + n_tile * 16,
+                                simd<sycl::half, 16>(out));
+                        }
+                    }
+                }
+            });
+        };
+        if (M <= 4) run_swiglu_sk8(std::integral_constant<int, 4>{});
+        else        run_swiglu_sk8(std::integral_constant<int, 8>{});
+        return;
+    }
 
     sycl::range<2> global_range(n_tiles, (M + M_TILE - 1) / M_TILE);
     sycl_exp::properties props_256grf{intel_exp::grf_size<256>};
@@ -708,9 +815,10 @@ void launch_qwen_q8_0_gemm_b60(
     const int g_tiles = K / 32;
 
     // Small-M (2 <= M <= 8) Split-K Q8_0 XMX DPAS fast path:
-    // Eliminates 4x weight re-reads on HC down/inject & GDN projections and fills all 160 XVEs!
+    // Uses SK=16 for narrow-N high-K (hc_attn_down/hc_ffn_down: N=256, K=8192 -> 256 threads!)
+    // and SK=8/4 for wider N to saturate all 160 XVEs on B60!
     if (M <= 8 && g_tiles >= 4 && (N % 16 == 0)) {
-        const int sk_val = (N <= 2048 && g_tiles >= 8) ? 8 : 4;
+        const int sk_val = (N <= 512 && g_tiles >= 16) ? 16 : ((N <= 2048 && g_tiles >= 8) ? 8 : 4);
         auto run_sk = [&](auto sk_tag) {
             constexpr int SK = decltype(sk_tag)::value;
             constexpr int RC = 8;
@@ -783,12 +891,14 @@ void launch_qwen_q8_0_gemm_b60(
                 }
             });
         };
-        if (sk_val == 8) run_sk(std::integral_constant<int, 8>{});
-        else             run_sk(std::integral_constant<int, 4>{});
+        if (sk_val == 16)     run_sk(std::integral_constant<int, 16>{});
+        else if (sk_val == 8) run_sk(std::integral_constant<int, 8>{});
+        else                  run_sk(std::integral_constant<int, 4>{});
         return;
     }
 
-    sycl::range<2> global_range(N / N_TILE, (M + M_TILE - 1) / M_TILE);
+    const int n_tiles = N / 16;
+    sycl::range<2> global_range((n_tiles + 1) / 2, (M + M_TILE - 1) / M_TILE);
     sycl_exp::properties props_256grf{intel_exp::grf_size<256>};
 
     q.parallel_for(global_range, props_256grf, [=](sycl::item<2> idx) SYCL_ESIMD_KERNEL {
@@ -796,6 +906,8 @@ void launch_qwen_q8_0_gemm_b60(
         const int m_blk   = idx.get_id(1);
         const int n0_tile = n_blk * 2;
         const int n1_tile = n_blk * 2 + 1;
+        const bool has_n1 = (n1_tile < n_tiles);
+        const int n1_safe = has_n1 ? n1_tile : n0_tile;
         const int k_tiles = K / 16;
         const int g_tiles = K / 32;
 
@@ -804,7 +916,7 @@ void launch_qwen_q8_0_gemm_b60(
 
         for (int g = 0; g < g_tiles; ++g) {
             auto sc0 = load_stream<sycl::half, 16, 32>(Scales + (static_cast<size_t>(n0_tile) * g_tiles + g) * 16);
-            auto sc1 = load_stream<sycl::half, 16, 32>(Scales + (static_cast<size_t>(n1_tile) * g_tiles + g) * 16);
+            auto sc1 = load_stream<sycl::half, 16, 32>(Scales + (static_cast<size_t>(n1_safe) * g_tiles + g) * 16);
 
             #pragma unroll
             for (int sub = 0; sub < 2; ++sub) {
@@ -823,7 +935,7 @@ void launch_qwen_q8_0_gemm_b60(
                 auto b0 = unpack_q8_0_to_vnni2(
                     load_stream<int8_t, 256, 64>(W_i8 + (static_cast<size_t>(n0_tile) * k_tiles + kt) * 256), sc0);
                 auto b1 = unpack_q8_0_to_vnni2(
-                    load_stream<int8_t, 256, 64>(W_i8 + (static_cast<size_t>(n1_tile) * k_tiles + kt) * 256), sc1);
+                    load_stream<int8_t, 256, 64>(W_i8 + (static_cast<size_t>(n1_safe) * k_tiles + kt) * 256), sc1);
 
                 acc00 = xmx::dpas<8, 8, float>(acc00, b0, a0);
                 acc01 = xmx::dpas<8, 8, float>(acc01, b1, a0);
@@ -835,7 +947,7 @@ void launch_qwen_q8_0_gemm_b60(
         simd<float, 16> bias0(0.0f), bias1(0.0f);
         if (Bias != nullptr) {
             bias0 = load_cached<sycl::half, 16, 32>(Bias + n0_tile * 16);
-            bias1 = load_cached<sycl::half, 16, 32>(Bias + n1_tile * 16);
+            if (has_n1) bias1 = load_cached<sycl::half, 16, 32>(Bias + n1_tile * 16);
         }
 
         #pragma unroll
@@ -844,23 +956,31 @@ void launch_qwen_q8_0_gemm_b60(
             int row1 = m_blk * 16 + r + 8;
             if (row0 < M) {
                 simd<float, 16> v0 = acc00.select<16, 1>(r * 16) + bias0;
-                simd<float, 16> v1 = acc01.select<16, 1>(r * 16) + bias1;
                 if (Residual != nullptr) {
                     v0 += simd<float, 16>(load_cached<sycl::half, 16, 32>(Residual + static_cast<size_t>(row0) * N + n0_tile * 16));
-                    v1 += simd<float, 16>(load_cached<sycl::half, 16, 32>(Residual + static_cast<size_t>(row0) * N + n1_tile * 16));
                 }
                 block_store<sycl::half, 16>(C_out + static_cast<size_t>(row0) * N + n0_tile * 16, simd<sycl::half, 16>(v0));
-                block_store<sycl::half, 16>(C_out + static_cast<size_t>(row0) * N + n1_tile * 16, simd<sycl::half, 16>(v1));
+                if (has_n1) {
+                    simd<float, 16> v1 = acc01.select<16, 1>(r * 16) + bias1;
+                    if (Residual != nullptr) {
+                        v1 += simd<float, 16>(load_cached<sycl::half, 16, 32>(Residual + static_cast<size_t>(row0) * N + n1_tile * 16));
+                    }
+                    block_store<sycl::half, 16>(C_out + static_cast<size_t>(row0) * N + n1_tile * 16, simd<sycl::half, 16>(v1));
+                }
             }
             if (row1 < M) {
                 simd<float, 16> v0 = acc10.select<16, 1>(r * 16) + bias0;
-                simd<float, 16> v1 = acc11.select<16, 1>(r * 16) + bias1;
                 if (Residual != nullptr) {
                     v0 += simd<float, 16>(load_cached<sycl::half, 16, 32>(Residual + static_cast<size_t>(row1) * N + n0_tile * 16));
-                    v1 += simd<float, 16>(load_cached<sycl::half, 16, 32>(Residual + static_cast<size_t>(row1) * N + n1_tile * 16));
                 }
                 block_store<sycl::half, 16>(C_out + static_cast<size_t>(row1) * N + n0_tile * 16, simd<sycl::half, 16>(v0));
-                block_store<sycl::half, 16>(C_out + static_cast<size_t>(row1) * N + n1_tile * 16, simd<sycl::half, 16>(v1));
+                if (has_n1) {
+                    simd<float, 16> v1 = acc11.select<16, 1>(r * 16) + bias1;
+                    if (Residual != nullptr) {
+                        v1 += simd<float, 16>(load_cached<sycl::half, 16, 32>(Residual + static_cast<size_t>(row1) * N + n1_tile * 16));
+                    }
+                    block_store<sycl::half, 16>(C_out + static_cast<size_t>(row1) * N + n1_tile * 16, simd<sycl::half, 16>(v1));
+                }
             }
         }
     });
@@ -1052,17 +1172,19 @@ void launch_moe_grouped_swiglu_b60(
 
     sycl_exp::properties props_256grf{intel_exp::grf_size<256>};
 
-    // Adaptive Split-K (SK = 4) for small-batch M <= 8 verification (1-2 token expert buckets):
-    // 128-GRF for 2x thread occupancy across B60's 160 XVEs with tiny 4 KiB SLM reduction!
+    // 128-GRF Split-K=4 for small-batch M <= 8 verification, specialized with RC=4
+    // when M <= 4 (halves DPAS cycles, accumulators, and SLM vs RC=8).
     if (M <= 8 && g_tiles >= 4) {
-        constexpr int SK = 4;
-        sycl::nd_range<2> ndr(
-            sycl::range<2>(static_cast<size_t>(num_e_slots) * SK, static_cast<size_t>(num_n_tiles)),
-            sycl::range<2>(SK, 1));
-        sycl_exp::properties props_128grf{intel_exp::grf_size<128>};
-        q.parallel_for(ndr, props_128grf, [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-            constexpr uint32_t HALF_SLM = SK * RC * TILE_N * sizeof(float); // 2048 B
-            slm_init<2 * HALF_SLM>(); // 4096 B total
+        auto run_moe_gu_sk = [&](auto rc_tag) {
+            constexpr int RC_SM = decltype(rc_tag)::value;
+            constexpr int SK = 4;
+            sycl::nd_range<2> ndr(
+                sycl::range<2>(static_cast<size_t>(num_e_slots) * SK, static_cast<size_t>(num_n_tiles)),
+                sycl::range<2>(SK, 1));
+            sycl_exp::properties props_128grf{intel_exp::grf_size<128>};
+            q.parallel_for(ndr, props_128grf, [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+            constexpr uint32_t HALF_SLM = SK * RC_SM * TILE_N * sizeof(float);
+            slm_init<2 * HALF_SLM>();
 
             const int wg_e   = static_cast<int>(item.get_group(0));
             const int sk     = static_cast<int>(item.get_local_id(0));
@@ -1086,10 +1208,10 @@ void launch_moe_grouped_swiglu_b60(
             const sycl::half* Sc   = gu_sc_ptrs[expert_id];
             const sycl::half* Szp  = gu_szp_ptrs[expert_id];
 
-            const int rem = esimd_min(RC, count);
-            const sycl::half* row_ptrs[RC];
+            const int rem = esimd_min(RC_SM, count);
+            const sycl::half* row_ptrs[RC_SM];
             #pragma unroll
-            for (int r = 0; r < RC; ++r) {
+            for (int r = 0; r < RC_SM; ++r) {
                 if (r < rem) {
                     int tok_idx = is_shared ? r : (sorted_pair_idx[start + r] / top_k);
                     row_ptrs[r] = x_norm + static_cast<size_t>(tok_idx) * hidden_size;
@@ -1102,8 +1224,8 @@ void launch_moe_grouped_swiglu_b60(
             const int g_beg = sk * g_per;
             const int g_end = esimd_min(g_tiles, g_beg + g_per);
 
-            simd<float, RC * TILE_N> gate_acc(0.0f);
-            simd<float, RC * TILE_N> up_acc(0.0f);
+            simd<float, RC_SM * TILE_N> gate_acc(0.0f);
+            simd<float, RC_SM * TILE_N> up_acc(0.0f);
 
             for (int g = g_beg; g < g_end; ++g) {
                 const size_t meta_off = (static_cast<size_t>(n_tile) * g_tiles + g) * 32;
@@ -1120,11 +1242,11 @@ void launch_moe_grouped_swiglu_b60(
                     const int kt    = g * TILES_PER_G + kt_in_g;
                     const int k_off = kt * K_STEP_FP16;
 
-                    simd<sycl::half, RC * 16> a_tile(0);
+                    simd<sycl::half, RC_SM * 16> a_tile(0);
                     #pragma unroll
-                    for (int r = 0; r < RC; ++r) {
+                    for (int r = 0; r < RC_SM; ++r) {
                         if (r < rem) {
-                            a_tile.select<16, 1>(r * 16) =
+                            a_tile.template select<16, 1>(r * 16) =
                                 load_cached<sycl::half, 16, 32>(row_ptrs[r] + k_off);
                         }
                     }
@@ -1135,18 +1257,18 @@ void launch_moe_grouped_swiglu_b60(
                     auto bg = unpack_w4_to_vnni2(raw_gu.select<128, 1>(0),   sc_g, szp_g);
                     auto bu = unpack_w4_to_vnni2(raw_gu.select<128, 1>(128), sc_u, szp_u);
 
-                    gate_acc = xmx::dpas<8, RC, float>(gate_acc, bg, a_tile);
-                    up_acc   = xmx::dpas<8, RC, float>(up_acc,   bu, a_tile);
+                    gate_acc = xmx::dpas<8, RC_SM, float>(gate_acc, bg, a_tile);
+                    up_acc   = xmx::dpas<8, RC_SM, float>(up_acc,   bu, a_tile);
                 }
             }
 
-            const uint32_t slm_g_base = static_cast<uint32_t>(sk * RC * TILE_N) * sizeof(float);
+            const uint32_t slm_g_base = static_cast<uint32_t>(sk * RC_SM * TILE_N) * sizeof(float);
             const uint32_t slm_u_base = HALF_SLM + slm_g_base;
             #pragma unroll
-            for (int r = 0; r < RC; ++r) {
+            for (int r = 0; r < RC_SM; ++r) {
                 if (r < rem) {
-                    slm_block_store<float, TILE_N>(slm_g_base + static_cast<uint32_t>(r * TILE_N) * sizeof(float), gate_acc.select<TILE_N, 1>(r * TILE_N));
-                    slm_block_store<float, TILE_N>(slm_u_base + static_cast<uint32_t>(r * TILE_N) * sizeof(float), up_acc.select<TILE_N, 1>(r * TILE_N));
+                    slm_block_store<float, TILE_N>(slm_g_base + static_cast<uint32_t>(r * TILE_N) * sizeof(float), gate_acc.template select<TILE_N, 1>(r * TILE_N));
+                    slm_block_store<float, TILE_N>(slm_u_base + static_cast<uint32_t>(r * TILE_N) * sizeof(float), up_acc.template select<TILE_N, 1>(r * TILE_N));
                 }
             }
             fence<fence_mask::local_barrier>();
@@ -1154,13 +1276,13 @@ void launch_moe_grouped_swiglu_b60(
 
             if (sk == 0) {
                 #pragma unroll
-                for (int r = 0; r < RC; ++r) {
+                for (int r = 0; r < RC_SM; ++r) {
                     if (r < rem) {
-                        simd<float, TILE_N> gv = gate_acc.select<TILE_N, 1>(r * TILE_N);
-                        simd<float, TILE_N> uv = up_acc.select<TILE_N, 1>(r * TILE_N);
+                        simd<float, TILE_N> gv = gate_acc.template select<TILE_N, 1>(r * TILE_N);
+                        simd<float, TILE_N> uv = up_acc.template select<TILE_N, 1>(r * TILE_N);
                         #pragma unroll
                         for (int s = 1; s < SK; ++s) {
-                            uint32_t off = static_cast<uint32_t>((s * RC + r) * TILE_N) * sizeof(float);
+                            uint32_t off = static_cast<uint32_t>((s * RC_SM + r) * TILE_N) * sizeof(float);
                             gv += slm_block_load<float, TILE_N>(off);
                             uv += slm_block_load<float, TILE_N>(HALF_SLM + off);
                         }
@@ -1171,7 +1293,10 @@ void launch_moe_grouped_swiglu_b60(
                     }
                 }
             }
-        });
+            });
+        };
+        if (M <= 4) run_moe_gu_sk(std::integral_constant<int, 4>{});
+        else        run_moe_gu_sk(std::integral_constant<int, 8>{});
         return;
     }
 
@@ -1298,16 +1423,19 @@ void launch_moe_grouped_down_w4_b60(
 
     sycl_exp::properties props_256grf{intel_exp::grf_size<256>};
 
-    // Adaptive Split-K (SK = 4) for small-batch M <= 8 verification (1-2 token expert buckets)
+    // 128-GRF Split-K=4 for small-batch M <= 8 verification, specialized with RC=4
+    // when M <= 4 (halves DPAS cycles, accumulators, and SLM vs RC=8).
     if (M <= 8 && g_tiles >= 4) {
-        constexpr int SK = 4;
-        sycl::nd_range<2> ndr(
-            sycl::range<2>(static_cast<size_t>(num_e_slots) * SK, static_cast<size_t>(num_n_blks)),
-            sycl::range<2>(SK, 1));
-        sycl_exp::properties props_128grf{intel_exp::grf_size<128>};
-        q.parallel_for(ndr, props_128grf, [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-            constexpr uint32_t HALF_SLM = SK * RC * 16 * sizeof(float); // 2048 B
-            slm_init<2 * HALF_SLM>(); // 4096 B total
+        auto run_moe_dn_sk = [&](auto rc_tag) {
+            constexpr int RC_SM = decltype(rc_tag)::value;
+            constexpr int SK = 4;
+            sycl::nd_range<2> ndr(
+                sycl::range<2>(static_cast<size_t>(num_e_slots) * SK, static_cast<size_t>(num_n_blks)),
+                sycl::range<2>(SK, 1));
+            sycl_exp::properties props_128grf{intel_exp::grf_size<128>};
+            q.parallel_for(ndr, props_128grf, [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+            constexpr uint32_t HALF_SLM = SK * RC_SM * 16 * sizeof(float);
+            slm_init<2 * HALF_SLM>();
 
             const int wg_e    = static_cast<int>(item.get_group(0));
             const int sk      = static_cast<int>(item.get_local_id(0));
@@ -1333,13 +1461,13 @@ void launch_moe_grouped_down_w4_b60(
             const sycl::half* Sc   = dn_sc_ptrs[expert_id];
             const sycl::half* Szp  = dn_szp_ptrs[expert_id];
 
-            const int rem = esimd_min(RC, count);
+            const int rem = esimd_min(RC_SM, count);
             const int g_per = (g_tiles + SK - 1) / SK;
             const int g_beg = sk * g_per;
             const int g_end = esimd_min(g_tiles, g_beg + g_per);
 
-            simd<float, RC * 16> acc0(0.0f);
-            simd<float, RC * 16> acc1(0.0f);
+            simd<float, RC_SM * 16> acc0(0.0f);
+            simd<float, RC_SM * 16> acc1(0.0f);
 
             for (int g = g_beg; g < g_end; ++g) {
                 const size_t m0 = (static_cast<size_t>(n0_tile) * g_tiles + g) * 16;
@@ -1354,11 +1482,11 @@ void launch_moe_grouped_down_w4_b60(
                     const int kt    = g * TILES_PER_G + kt_in_g;
                     const int k_off = kt * K_STEP_FP16;
 
-                    simd<sycl::half, RC * 16> a_tile(0);
+                    simd<sycl::half, RC_SM * 16> a_tile(0);
                     #pragma unroll
-                    for (int r = 0; r < RC; ++r) {
+                    for (int r = 0; r < RC_SM; ++r) {
                         if (r < rem) {
-                            a_tile.select<16, 1>(r * 16) = load_cached<sycl::half, 16, 32>(
+                            a_tile.template select<16, 1>(r * 16) = load_cached<sycl::half, 16, 32>(
                                 inter_buf + static_cast<size_t>(start + r) * ffn_dim + k_off);
                         }
                     }
@@ -1371,18 +1499,18 @@ void launch_moe_grouped_down_w4_b60(
                     auto b0 = unpack_w4_to_vnni2(raw0, sc0, szp0);
                     auto b1 = unpack_w4_to_vnni2(raw1, sc1, szp1);
 
-                    acc0 = xmx::dpas<8, RC, float>(acc0, b0, a_tile);
-                    acc1 = xmx::dpas<8, RC, float>(acc1, b1, a_tile);
+                    acc0 = xmx::dpas<8, RC_SM, float>(acc0, b0, a_tile);
+                    acc1 = xmx::dpas<8, RC_SM, float>(acc1, b1, a_tile);
                 }
             }
 
-            const uint32_t slm_0_base = static_cast<uint32_t>(sk * RC * 16) * sizeof(float);
+            const uint32_t slm_0_base = static_cast<uint32_t>(sk * RC_SM * 16) * sizeof(float);
             const uint32_t slm_1_base = HALF_SLM + slm_0_base;
             #pragma unroll
-            for (int r = 0; r < RC; ++r) {
+            for (int r = 0; r < RC_SM; ++r) {
                 if (r < rem) {
-                    slm_block_store<float, 16>(slm_0_base + static_cast<uint32_t>(r * 16) * sizeof(float), acc0.select<16, 1>(r * 16));
-                    slm_block_store<float, 16>(slm_1_base + static_cast<uint32_t>(r * 16) * sizeof(float), acc1.select<16, 1>(r * 16));
+                    slm_block_store<float, 16>(slm_0_base + static_cast<uint32_t>(r * 16) * sizeof(float), acc0.template select<16, 1>(r * 16));
+                    slm_block_store<float, 16>(slm_1_base + static_cast<uint32_t>(r * 16) * sizeof(float), acc1.template select<16, 1>(r * 16));
                 }
             }
             fence<fence_mask::local_barrier>();
@@ -1390,13 +1518,13 @@ void launch_moe_grouped_down_w4_b60(
 
             if (sk == 0) {
                 #pragma unroll
-                for (int r = 0; r < RC; ++r) {
+                for (int r = 0; r < RC_SM; ++r) {
                     if (r < rem) {
-                        simd<float, 16> v0 = acc0.select<16, 1>(r * 16);
-                        simd<float, 16> v1 = acc1.select<16, 1>(r * 16);
+                        simd<float, 16> v0 = acc0.template select<16, 1>(r * 16);
+                        simd<float, 16> v1 = acc1.template select<16, 1>(r * 16);
                         #pragma unroll
                         for (int s = 1; s < SK; ++s) {
-                            uint32_t off = static_cast<uint32_t>((s * RC + r) * 16) * sizeof(float);
+                            uint32_t off = static_cast<uint32_t>((s * RC_SM + r) * 16) * sizeof(float);
                             v0 += slm_block_load<float, 16>(off);
                             v1 += slm_block_load<float, 16>(HALF_SLM + off);
                         }
@@ -1407,7 +1535,10 @@ void launch_moe_grouped_down_w4_b60(
                     }
                 }
             }
-        });
+            });
+        };
+        if (M <= 4) run_moe_dn_sk(std::integral_constant<int, 4>{});
+        else        run_moe_dn_sk(std::integral_constant<int, 8>{});
         return;
     }
 

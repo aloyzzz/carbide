@@ -235,8 +235,14 @@ struct GDNStatePool {
     static size_t required_bytes(const QwenModelConfig& cfg, int min_spec_depth = 0) {
         if (cfg.arch != QwenArch::QWEN4_HYBRID) return 0;
         int gdn_layers = cfg.num_layers - cfg.num_kv_layers();
-        // ring_size + 1 checkpoint slot
-        int total_slots = 1 + std::max(std::max(0, cfg.mtp_depth), min_spec_depth) + 1;
+        // ring_size + 1 checkpoint slot. When MTP is enabled (spec_depth > 0), a
+        // verify batch processes M = spec_depth + 1 tokens starting from
+        // committed_slot and writing to (committed_slot + 1 + m) % ring_size for
+        // m = 0..spec_depth. Keeping committed_slot untouched in case all drafts
+        // are rejected (or m=0 needs rollback) requires ring_size >= spec_depth + 2.
+        const int eff_spec = std::max(std::max(0, cfg.mtp_depth), min_spec_depth);
+        const int r_size = (eff_spec > 0) ? (2 + eff_spec) : 1;
+        int total_slots = r_size + 1;
         int c_ch  = (2 * cfg.gdn_num_k_heads + cfg.gdn_num_v_heads) * cfg.gdn_head_dim;
         size_t state_elems = static_cast<size_t>(gdn_layers) * total_slots * cfg.gdn_num_v_heads * cfg.gdn_head_dim * cfg.gdn_head_dim;
         size_t conv_elems  = static_cast<size_t>(gdn_layers) * total_slots * std::max(1, cfg.gdn_conv_kernel - 1) * c_ch;
@@ -252,7 +258,7 @@ struct GDNStatePool {
         conv_kernel    = cfg.gdn_conv_kernel;
         conv_channels  = (2 * num_k_heads + num_v_heads) * head_dim;
         spec_depth     = std::max(std::max(0, cfg.mtp_depth), min_spec_depth);
-        ring_size      = static_cast<uint32_t>(1 + spec_depth);
+        ring_size      = static_cast<uint32_t>((spec_depth > 0) ? (2 + spec_depth) : 1);
         committed_slot = 0;
 
         size_t state_elems = static_cast<size_t>(num_gdn_layers) * ring_size * state_slot_stride();

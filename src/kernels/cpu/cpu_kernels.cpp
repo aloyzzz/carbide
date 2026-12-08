@@ -1194,9 +1194,21 @@ void qwen4_hc_silu_up_mix(
     const PackedWeightMatrix& W_up,
     half_t* mixed_out,
     half_t* gate_scratch,
-    int M, int H, int hc, int hc_lr) {
-    qwen4_hc_silu_div(ctx, const_cast<half_t*>(lo), M, hc_lr, hc);
-    linear_forward(ctx, lo, W_up, nullptr, gate_scratch, M);
+    int M, int H, int hc, int hc_lr, int lo_stride) {
+    const int stride = (lo_stride > 0) ? lo_stride : hc_lr;
+    if (stride == hc_lr) {
+        qwen4_hc_silu_div(ctx, const_cast<half_t*>(lo), M, hc_lr, hc);
+        linear_forward(ctx, lo, W_up, nullptr, gate_scratch, M);
+    } else {
+        std::vector<half_t> packed(static_cast<size_t>(M) * hc_lr);
+        for (int m = 0; m < M; ++m) {
+            std::memcpy(packed.data() + static_cast<size_t>(m) * hc_lr,
+                        lo + static_cast<size_t>(m) * stride,
+                        static_cast<size_t>(hc_lr) * sizeof(half_t));
+        }
+        qwen4_hc_silu_div(ctx, packed.data(), M, hc_lr, hc);
+        linear_forward(ctx, packed.data(), W_up, nullptr, gate_scratch, M);
+    }
     qwen4_hc_mix(ctx, xn, gate_scratch, mixed_out, M, H, hc);
 }
 

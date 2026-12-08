@@ -48,7 +48,9 @@ void linear_forward(
     auto*       C_h   = reinterpret_cast<sycl::half*>(C_out);
 
     if (W.format == QuantFormat::W4_B60_VNNI2_G32) {
-        if (M == 1) {
+        if (M == 1 && W.N >= 16384) {
+            launch_qwen_w4a16_decode_nosplit_b60<32>(q, A_h, W.data, Sc_h, Szp_h, B_h, R_h, C_h, W.N, W.K);
+        } else if (M == 1) {
             int sk = select_split_k(W.N, W.K, 32);
             if (sk == 16) {
                 launch_qwen_w4a16_decode_splitk_b60<16, 32>(q, A_h, W.data, Sc_h, Szp_h, B_h, R_h, C_h, W.N, W.K);
@@ -116,7 +118,7 @@ void linear_forward(
     if (W.format == QuantFormat::Q6_K_B60_VNNI2) {
         if (M == 1 && W.N >= 16384) {
             launch_qwen_q6k_decode_nosplit_b60(q, A_h, W.data, W.data_hi, Sc_h, B_h, R_h, C_h, W.N, W.K);
-        } else if (M >= 2 && M <= 4 && W.N >= 16384) {
+        } else if (M >= 2 && M <= 6 && W.N >= 16384) {
             launch_qwen_q6k_decode_nosplit_batch_b60(q, A_h, W.data, W.data_hi, Sc_h, B_h, R_h, C_h, M, W.N, W.K);
         } else if (M == 1 || W.N < 32) {
             for (int m = 0; m < M; ++m) {
@@ -155,10 +157,12 @@ void linear_forward(
     }
 
     // F16 linear (used by MoE w_router & narrow ssm_alpha/beta):
-    // Vectorized ESIMD Split-K for M==1, 4-row tiled 64B-burst ESIMD for M>1!
+    // M==1: Split-K=8; 2<=M<=8: 128-GRF Small-M Split-K=8 (fixes narrow-N XVE starvation!); M>8: 4-row 64B-burst!
     const auto* W_h = reinterpret_cast<const sycl::half*>(W.data);
     if (M == 1) {
         launch_qwen_f16_decode_splitk_b60<8>(q, A_h, W_h, B_h, R_h, C_h, W.N, W.K);
+    } else if (M <= 8 && (W.K % 32 == 0)) {
+        launch_qwen_f16_smallm_splitk_b60<8>(q, A_h, W_h, B_h, R_h, C_h, M, W.N, W.K);
     } else if ((W.K % 32 == 0)) {
         const int N = W.N, K = W.K;
         const int m_blks = (M + 3) / 4;
@@ -1552,7 +1556,8 @@ void qwen4_hc_silu_up_mix(
     const PackedWeightMatrix& W_up,
     half_t* mixed_out,
     half_t* gate_scratch,
-    int M, int H, int hc, int hc_lr) {
+    int M, int H, int hc, int hc_lr, int lo_stride) {
+    const int eff_stride = (lo_stride > 0) ? lo_stride : hc_lr;
     if (W_up.format == QuantFormat::Q8_0_B60_VNNI2 &&
         (H % 16 == 0) && (hc_lr % 32 == 0) && W_up.K == hc_lr && W_up.N == hc * H && hc == 4) {
         launch_qwen4_hc_silu_up_mix_q8_b60(
@@ -1562,12 +1567,28 @@ void qwen4_hc_silu_up_mix(
             reinterpret_cast<const int8_t*>(W_up.data),
             reinterpret_cast<const sycl::half*>(W_up.scales),
             reinterpret_cast<sycl::half*>(mixed_out),
-            H, hc, hc_lr, M);
+            H, hc, hc_lr, M, eff_stride);
         return;
     }
     // Generic fallback (non-Q8_0 W_up or hc != 4)
-    qwen4_hc_silu_div(ctx, const_cast<half_t*>(lo), M, hc_lr, hc);
-    linear_forward(ctx, lo, W_up, nullptr, gate_scratch, M);
+    if (eff_stride == hc_lr) {
+        qwen4_hc_silu_div(ctx, const_cast<half_t*>(lo), M, hc_lr, hc);
+        linear_forward(ctx, lo, W_up, nullptr, gate_scratch, M);
+    } else {
+        sycl::queue& q = *ctx.queue;
+        auto* tmp = sycl::malloc_device<half_t>(static_cast<size_t>(M) * hc_lr, q);
+        const auto* src_h = reinterpret_cast<const sycl::half*>(lo);
+        auto* dst_h = reinterpret_cast<sycl::half*>(tmp);
+        q.parallel_for(sycl::range<2>(static_cast<size_t>(M), static_cast<size_t>(hc_lr)), [=](sycl::item<2> idx) {
+            int m = idx.get_id(0);
+            int k = idx.get_id(1);
+            dst_h[static_cast<size_t>(m) * hc_lr + k] = src_h[static_cast<size_t>(m) * eff_stride + k];
+        });
+        qwen4_hc_silu_div(ctx, tmp, M, hc_lr, hc);
+        linear_forward(ctx, tmp, W_up, nullptr, gate_scratch, M);
+        q.wait();
+        sycl::free(tmp, q);
+    }
     qwen4_hc_mix(ctx, xn, gate_scratch, mixed_out, M, H, hc);
 }
 

@@ -27,6 +27,7 @@ namespace {
 constexpr int K_STEP_FP16 = 16;
 
 // Streaming LSC load for single-use weights (L1 streaming, L2 uncached)
+// Uses native D32 (uint32_t) LSC block_load for byte arrays to avoid D8 bus halving on Xe2!
 template <typename T, int N, size_t Align = (sizeof(T) * N >= 64 ? 64 : 32)>
 ESIMD_INLINE simd<T, N> load_stream(const T* ptr) {
     properties props{
@@ -34,7 +35,12 @@ ESIMD_INLINE simd<T, N> load_stream(const T* ptr) {
         cache_hint_L2<cache_hint::uncached>,
         alignment<Align>
     };
-    return block_load<T, N>(ptr, props);
+    if constexpr (sizeof(T) == 1 && (N % 4 == 0)) {
+        simd<uint32_t, N / 4> raw = block_load<uint32_t, N / 4>(reinterpret_cast<const uint32_t*>(ptr), props);
+        return raw.template bit_cast_view<T>();
+    } else {
+        return block_load<T, N>(ptr, props);
+    }
 }
 
 // Streaming LSC load for metadata/scales (L1 streaming, L2 cached so 32B loads reuse 64B cachelines)
@@ -173,6 +179,84 @@ void launch_qwen_w4a16_decode_splitk_b60(
             if (Residual != nullptr) acc_total += simd<float, 16>(load_cached<sycl::half, 16, 32>(Residual + n_tile * 16));
             block_store<sycl::half, 16>(Y_out + n_tile * 16, simd<sycl::half, 16>(acc_total));
         }
+    });
+}
+
+// Large-N (N >= 16384, e.g. 64K W4 draft_lm_head) Nosplit Decode:
+// Zero SLM barriers, 256B D32 burst loads per G=32 group, 16 adjacent n_tiles per WG sharing X in L1!
+template <int GROUP_SIZE>
+void launch_qwen_w4a16_decode_nosplit_b60(
+    sycl::queue& q,
+    const sycl::half* X,
+    const uint8_t*    W_packed,
+    const sycl::half* Scales,
+    const sycl::half* Szps,
+    const sycl::half* Bias,
+    const sycl::half* Residual,
+    sycl::half*       Y_out,
+    int N, int K) {
+
+    constexpr int TILES_PER_G = GROUP_SIZE / K_STEP_FP16;
+    const int num_n_tiles = N / 16;
+    const int k_tiles     = K / K_STEP_FP16;
+    const int g_tiles     = K / GROUP_SIZE;
+    constexpr int WG      = 16;
+    const int global_sz   = ((num_n_tiles + WG - 1) / WG) * WG;
+
+    q.parallel_for(sycl::nd_range<1>(global_sz, WG), [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        const int n_tile = static_cast<int>(item.get_global_id(0));
+        if (n_tile >= num_n_tiles) return;
+        const size_t row_k_base = static_cast<size_t>(n_tile) * k_tiles;
+        const size_t row_g_base = static_cast<size_t>(n_tile) * g_tiles;
+
+        simd<float, 16> acc_total(0.0f);
+
+        for (int g = 0; g < g_tiles; ++g) {
+            if (g + 2 < g_tiles) {
+                prefetch_stream<256>(W_packed + (row_k_base + (g + 2) * TILES_PER_G) * 128);
+            }
+            simd<float, 16> sc  = load_meta<sycl::half, 16, 32>(Scales + (row_g_base + g) * 16);
+            simd<float, 16> szp = load_meta<sycl::half, 16, 32>(Szps   + (row_g_base + g) * 16);
+
+            if constexpr (GROUP_SIZE == 32) {
+                simd<float, 32>   x_pair = load_cached<sycl::half, 32, 64>(X + g * 32);
+                simd<uint8_t, 256> raw   = load_stream<uint8_t, 256, 64>(W_packed + (row_k_base + g * 2) * 128);
+                float x_sum = sycl::ext::intel::esimd::reduce<float>(x_pair, std::plus<>{});
+
+                simd<float, 16> acc_q(0.0f);
+                #pragma unroll
+                for (int d = 0; d < 16; ++d) {
+                    float xe = x_pair[2 * d];
+                    float xo = x_pair[2 * d + 1];
+                    simd<uint8_t, 16> packed = raw.select<16, 1>(d * 16);
+                    acc_q += xe * simd<float, 16>(packed & 0x0F);
+                    acc_q += xo * simd<float, 16>(packed >> 4);
+                }
+                acc_total += acc_q * sc + x_sum * szp;
+            } else {
+                simd<float, 16> acc_q(0.0f);
+                float x_sum = 0.0f;
+                #pragma unroll
+                for (int kt_in_g = 0; kt_in_g < TILES_PER_G; ++kt_in_g) {
+                    const int kt = g * TILES_PER_G + kt_in_g;
+                    simd<float, 16> x_vec = load_cached<sycl::half, 16, 32>(X + kt * K_STEP_FP16);
+                    x_sum += sycl::ext::intel::esimd::reduce<float>(x_vec, std::plus<>{});
+                    simd<uint8_t, 128> raw = load_stream<uint8_t, 128, 64>(W_packed + (row_k_base + kt) * 128);
+                    #pragma unroll
+                    for (int d = 0; d < 8; ++d) {
+                        float xe = x_vec[2 * d], xo = x_vec[2 * d + 1];
+                        simd<uint8_t, 16> packed = raw.select<16, 1>(d * 16);
+                        acc_q += xe * simd<float, 16>(packed & 0x0F);
+                        acc_q += xo * simd<float, 16>(packed >> 4);
+                    }
+                }
+                acc_total += acc_q * sc + x_sum * szp;
+            }
+        }
+
+        if (Bias != nullptr)     acc_total += simd<float, 16>(load_cached<sycl::half, 16, 32>(Bias + n_tile * 16));
+        if (Residual != nullptr) acc_total += simd<float, 16>(load_cached<sycl::half, 16, 32>(Residual + n_tile * 16));
+        block_store<sycl::half, 16>(Y_out + n_tile * 16, simd<sycl::half, 16>(acc_total));
     });
 }
 
@@ -654,6 +738,76 @@ void launch_qwen_f16_decode_splitk_b60(
     });
 }
 
+// 128-GRF Split-K F16 Small-M (2 <= M <= 8) kernel:
+// Streams W_f16 ONCE for all M tokens with SPLIT_K threads per output row (saturates 160 XVEs for narrow N)!
+template <int SPLIT_K>
+void launch_qwen_f16_smallm_splitk_b60(
+    sycl::queue& q,
+    const sycl::half* X,
+    const sycl::half* W_f16,
+    const sycl::half* Bias,
+    const sycl::half* Residual,
+    sycl::half*       Y_out,
+    int M, int N, int K) {
+
+    const int k_chunks = K / 32;
+    sycl::nd_range<1> range(static_cast<size_t>(N) * SPLIT_K, SPLIT_K);
+
+    q.parallel_for(range, [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        constexpr uint32_t MAX_M = 8;
+        slm_init<MAX_M * SPLIT_K * sizeof(float)>();
+        const int row   = static_cast<int>(item.get_group(0));
+        const int sk    = static_cast<int>(item.get_local_id(0));
+        const int c_per = (k_chunks + SPLIT_K - 1) / SPLIT_K;
+        const int c_beg = sk * c_per;
+        const int c_end = esimd_min(k_chunks, c_beg + c_per);
+
+        const sycl::half* w_row = W_f16 + static_cast<size_t>(row) * K;
+        simd<float, 32> acc0(0.0f), acc1(0.0f), acc2(0.0f), acc3(0.0f);
+        simd<float, 32> acc4(0.0f), acc5(0.0f), acc6(0.0f), acc7(0.0f);
+
+        for (int c = c_beg; c < c_end; ++c) {
+            const int k = c * 32;
+            simd<float, 32> wv = load_stream<sycl::half, 32, 64>(w_row + k);
+            acc0 += simd<float, 32>(load_cached<sycl::half, 32, 64>(X + k)) * wv;
+            if (M > 1) acc1 += simd<float, 32>(load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(1) * K + k)) * wv;
+            if (M > 2) acc2 += simd<float, 32>(load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(2) * K + k)) * wv;
+            if (M > 3) acc3 += simd<float, 32>(load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(3) * K + k)) * wv;
+            if (M > 4) acc4 += simd<float, 32>(load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(4) * K + k)) * wv;
+            if (M > 5) acc5 += simd<float, 32>(load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(5) * K + k)) * wv;
+            if (M > 6) acc6 += simd<float, 32>(load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(6) * K + k)) * wv;
+            if (M > 7) acc7 += simd<float, 32>(load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(7) * K + k)) * wv;
+        }
+
+        simd<float, 8> local_s(0.0f);
+        local_s[0] = sycl::ext::intel::esimd::reduce<float>(acc0, std::plus<>{});
+        if (M > 1) local_s[1] = sycl::ext::intel::esimd::reduce<float>(acc1, std::plus<>{});
+        if (M > 2) local_s[2] = sycl::ext::intel::esimd::reduce<float>(acc2, std::plus<>{});
+        if (M > 3) local_s[3] = sycl::ext::intel::esimd::reduce<float>(acc3, std::plus<>{});
+        if (M > 4) local_s[4] = sycl::ext::intel::esimd::reduce<float>(acc4, std::plus<>{});
+        if (M > 5) local_s[5] = sycl::ext::intel::esimd::reduce<float>(acc5, std::plus<>{});
+        if (M > 6) local_s[6] = sycl::ext::intel::esimd::reduce<float>(acc6, std::plus<>{});
+        if (M > 7) local_s[7] = sycl::ext::intel::esimd::reduce<float>(acc7, std::plus<>{});
+
+        slm_block_store<float, 8>(static_cast<uint32_t>(sk * 8) * sizeof(float), local_s);
+        barrier();
+
+        if (sk == 0) {
+            simd<float, 8> tot = local_s;
+            #pragma unroll
+            for (int s = 1; s < SPLIT_K; ++s) {
+                tot += slm_block_load<float, 8>(static_cast<uint32_t>(s * 8) * sizeof(float));
+            }
+            float bv = (Bias != nullptr) ? static_cast<float>(Bias[row]) : 0.0f;
+            for (int m = 0; m < M; ++m) {
+                float v = tot[m] + bv;
+                if (Residual != nullptr) v += static_cast<float>(Residual[static_cast<size_t>(m) * N + row]);
+                Y_out[static_cast<size_t>(m) * N + row] = static_cast<sycl::half>(v);
+            }
+        }
+    });
+}
+
 // ============================================================================
 // 7. DEVICE-SIDE PARALLEL ESIMD MoE ROUTER SOFTMAX + TOP-K + SHARED GATE
 // 16 threads/token: loads logits ONCE into registers, parallel shared-gate dot,
@@ -917,6 +1071,7 @@ void launch_qwen_q6k_decode_splitk_b60(
     });
 }
 
+
 template <int SPLIT_K>
 void launch_qwen_q8_0_decode_splitk_b60(
     sycl::queue& q,
@@ -978,6 +1133,7 @@ void launch_qwen_q8_0_decode_splitk_b60(
         }
     });
 }
+
 
 // ============================================================================
 // 9. DEDICATED HIGH-OCCUPANCY LM_HEAD GEMV (SPLIT_K = 1, Zero SLM/Barrier)
@@ -1058,7 +1214,7 @@ void launch_qwen_q6k_decode_nosplit_b60(
     });
 }
 
-// 128-GRF multi-row (2 <= M <= 4) Q6_K nosplit for large-N (lm_head) verify:
+// 128-GRF multi-row (2 <= M <= 6) Q6_K nosplit for large-N (lm_head) verify:
 // Streams 256B W_lo + 128B W_hi + 64B Scales ONCE for all M tokens!
 void launch_qwen_q6k_decode_nosplit_batch_b60(
     sycl::queue& q,
@@ -1082,7 +1238,7 @@ void launch_qwen_q6k_decode_nosplit_batch_b60(
         if (n_tile >= num_n_tiles) return;
         const size_t row_base = static_cast<size_t>(n_tile) * k_tiles;
 
-        simd<float, 16> acc0(0.0f), acc1(0.0f), acc2(0.0f), acc3(0.0f);
+        simd<float, 16> acc0(0.0f), acc1(0.0f), acc2(0.0f), acc3(0.0f), acc4(0.0f), acc5(0.0f);
 
         for (int g = 0; g < g_tiles; ++g) {
             const size_t tile_idx = row_base + g * 2;
@@ -1096,10 +1252,12 @@ void launch_qwen_q6k_decode_nosplit_batch_b60(
             simd<uint8_t, 128>   hi_pair = load_stream<uint8_t, 128, 64>(W_hi + tile_idx * 64);
 
             simd<float, 32> xp0 = load_cached<sycl::half, 32, 64>(X + g * 32);
-            simd<float, 32> xp1(0.0f), xp2(0.0f), xp3(0.0f);
+            simd<float, 32> xp1(0.0f), xp2(0.0f), xp3(0.0f), xp4(0.0f), xp5(0.0f);
             if (M > 1) xp1 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(1) * K + g * 32);
             if (M > 2) xp2 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(2) * K + g * 32);
             if (M > 3) xp3 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(3) * K + g * 32);
+            if (M > 4) xp4 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(4) * K + g * 32);
+            if (M > 5) xp5 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(5) * K + g * 32);
 
             #pragma unroll
             for (int sub = 0; sub < 2; ++sub) {
@@ -1108,13 +1266,17 @@ void launch_qwen_q6k_decode_nosplit_batch_b60(
                 simd<float, 16> x1 = xp1.select<16, 1>(sub * 16);
                 simd<float, 16> x2 = xp2.select<16, 1>(sub * 16);
                 simd<float, 16> x3 = xp3.select<16, 1>(sub * 16);
+                simd<float, 16> x4 = xp4.select<16, 1>(sub * 16);
+                simd<float, 16> x5 = xp5.select<16, 1>(sub * 16);
 
                 float xs0 = sycl::ext::intel::esimd::reduce<float>(x0, std::plus<>{});
                 float xs1 = (M > 1) ? sycl::ext::intel::esimd::reduce<float>(x1, std::plus<>{}) : 0.0f;
                 float xs2 = (M > 2) ? sycl::ext::intel::esimd::reduce<float>(x2, std::plus<>{}) : 0.0f;
                 float xs3 = (M > 3) ? sycl::ext::intel::esimd::reduce<float>(x3, std::plus<>{}) : 0.0f;
+                float xs4 = (M > 4) ? sycl::ext::intel::esimd::reduce<float>(x4, std::plus<>{}) : 0.0f;
+                float xs5 = (M > 5) ? sycl::ext::intel::esimd::reduce<float>(x5, std::plus<>{}) : 0.0f;
 
-                simd<float, 16> q0(0.0f), q1(0.0f), q2(0.0f), q3(0.0f);
+                simd<float, 16> q0(0.0f), q1(0.0f), q2(0.0f), q3(0.0f), q4(0.0f), q5(0.0f);
                 const int lo_base = sub * 128;
                 const int hi_base = sub * 64;
                 #pragma unroll
@@ -1142,11 +1304,21 @@ void launch_qwen_q6k_decode_nosplit_batch_b60(
                         float d0 = x3[4 * qs + 0], d1 = x3[4 * qs + 1], d2 = x3[4 * qs + 2], d3 = x3[4 * qs + 3];
                         q3 += d0 * w0 + d1 * w1 + d2 * w2 + d3 * w3;
                     }
+                    if (M > 4) {
+                        float e0 = x4[4 * qs + 0], e1 = x4[4 * qs + 1], e2 = x4[4 * qs + 2], e3 = x4[4 * qs + 3];
+                        q4 += e0 * w0 + e1 * w1 + e2 * w2 + e3 * w3;
+                    }
+                    if (M > 5) {
+                        float f0 = x5[4 * qs + 0], f1 = x5[4 * qs + 1], f2 = x5[4 * qs + 2], f3 = x5[4 * qs + 3];
+                        q5 += f0 * w0 + f1 * w1 + f2 * w2 + f3 * w3;
+                    }
                 }
                 acc0 += (q0 - 32.0f * xs0) * sc;
                 if (M > 1) acc1 += (q1 - 32.0f * xs1) * sc;
                 if (M > 2) acc2 += (q2 - 32.0f * xs2) * sc;
                 if (M > 3) acc3 += (q3 - 32.0f * xs3) * sc;
+                if (M > 4) acc4 += (q4 - 32.0f * xs4) * sc;
+                if (M > 5) acc5 += (q5 - 32.0f * xs5) * sc;
             }
         }
 
@@ -1172,11 +1344,22 @@ void launch_qwen_q6k_decode_nosplit_batch_b60(
             if (Residual != nullptr) v += simd<float, 16>(load_cached<sycl::half, 16, 32>(Residual + static_cast<size_t>(3) * N + n_tile * 16));
             block_store<sycl::half, 16>(Y_out + static_cast<size_t>(3) * N + n_tile * 16, simd<sycl::half, 16>(v));
         }
+        if (M > 4) {
+            simd<float, 16> v = acc4 + bias_v;
+            if (Residual != nullptr) v += simd<float, 16>(load_cached<sycl::half, 16, 32>(Residual + static_cast<size_t>(4) * N + n_tile * 16));
+            block_store<sycl::half, 16>(Y_out + static_cast<size_t>(4) * N + n_tile * 16, simd<sycl::half, 16>(v));
+        }
+        if (M > 5) {
+            simd<float, 16> v = acc5 + bias_v;
+            if (Residual != nullptr) v += simd<float, 16>(load_cached<sycl::half, 16, 32>(Residual + static_cast<size_t>(5) * N + n_tile * 16));
+            block_store<sycl::half, 16>(Y_out + static_cast<size_t>(5) * N + n_tile * 16, simd<sycl::half, 16>(v));
+        }
     });
 }
 
-// Batched narrow-N (N < 32, e.g. hc_inject N=4 or ssm_alpha/beta) Q8_0 Split-K kernel:
-// Processes ALL M tokens in ONE launch (eliminating M sequential launches during prefill/verify!)
+// Batched narrow-N (N < 32, e.g. hc_inject N=4) Q8_0 Split-K kernel:
+// For M <= 6: streams W_i8 ONCE for all M tokens with SK=32 (4x-6x less weight traffic!)
+// For M > 6:  processes ALL M tokens in ONE launch!
 void launch_qwen_q8_0_narrow_batch_b60(
     sycl::queue& q,
     const sycl::half* X,
@@ -1187,10 +1370,94 @@ void launch_qwen_q8_0_narrow_batch_b60(
     sycl::half*       Y_out,
     int M, int N, int K) {
 
-    constexpr int SK = 16;
     const int num_n_tiles = (N + 15) / 16;
     const int k_tiles     = K / 16;
     const int g_tiles     = K / 32;
+
+    if (M <= 6 && g_tiles >= 32) {
+        constexpr int SK = 32;
+        sycl::nd_range<2> ndr(
+            sycl::range<2>(static_cast<size_t>(num_n_tiles), SK),
+            sycl::range<2>(1, SK));
+        q.parallel_for(ndr, [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+            constexpr uint32_t MAX_M = 6;
+            slm_init<SK * MAX_M * 64>(); // 32 * 6 * 64 = 12288 B
+            const int n_tile = static_cast<int>(item.get_group(0));
+            const int sk     = static_cast<int>(item.get_local_id(1));
+            const int g_per  = (g_tiles + SK - 1) / SK;
+            const int g_beg  = sk * g_per;
+            const int g_end  = esimd_min(g_tiles, g_beg + g_per);
+
+            simd<float, 16> a0(0.0f), a1(0.0f), a2(0.0f), a3(0.0f), a4(0.0f), a5(0.0f);
+            for (int g = g_beg; g < g_end; ++g) {
+                if (g + 1 < g_end) {
+                    prefetch_stream<256>(W_i8 + (static_cast<size_t>(n_tile) * k_tiles + (g + 1) * 2) * 256);
+                }
+                simd<float, 16> sc = load_meta<sycl::half, 16, 32>(Scales + (static_cast<size_t>(n_tile) * g_tiles + g) * 16);
+                simd<float, 32> x0 = load_cached<sycl::half, 32, 64>(X + g * 32);
+                simd<float, 32> x1(0.0f), x2(0.0f), x3(0.0f), x4(0.0f), x5(0.0f);
+                if (M > 1) x1 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(1) * K + g * 32);
+                if (M > 2) x2 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(2) * K + g * 32);
+                if (M > 3) x3 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(3) * K + g * 32);
+                if (M > 4) x4 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(4) * K + g * 32);
+                if (M > 5) x5 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(5) * K + g * 32);
+
+                simd<float, 16> q0(0.0f), q1(0.0f), q2(0.0f), q3(0.0f), q4(0.0f), q5(0.0f);
+                #pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int kt = g * 2 + sub;
+                    simd<int8_t, 256> w_tile = load_stream<int8_t, 256, 64>(
+                        W_i8 + (static_cast<size_t>(n_tile) * k_tiles + kt) * 256);
+                    #pragma unroll
+                    for (int k_in = 0; k_in < 16; ++k_in) {
+                        simd<float, 16> wf = w_tile.select<16, 1>(k_in * 16);
+                        int xi = sub * 16 + k_in;
+                        float s0 = x0[xi]; q0 += s0 * wf;
+                        if (M > 1) { float s1 = x1[xi]; q1 += s1 * wf; }
+                        if (M > 2) { float s2 = x2[xi]; q2 += s2 * wf; }
+                        if (M > 3) { float s3 = x3[xi]; q3 += s3 * wf; }
+                        if (M > 4) { float s4 = x4[xi]; q4 += s4 * wf; }
+                        if (M > 5) { float s5 = x5[xi]; q5 += s5 * wf; }
+                    }
+                }
+                a0 += q0 * sc;
+                if (M > 1) a1 += q1 * sc;
+                if (M > 2) a2 += q2 * sc;
+                if (M > 3) a3 += q3 * sc;
+                if (M > 4) a4 += q4 * sc;
+                if (M > 5) a5 += q5 * sc;
+            }
+
+            uint32_t base = static_cast<uint32_t>(sk * MAX_M) * 64;
+            slm_block_store<float, 16>(base + 0 * 64, a0);
+            if (M > 1) slm_block_store<float, 16>(base + 1 * 64, a1);
+            if (M > 2) slm_block_store<float, 16>(base + 2 * 64, a2);
+            if (M > 3) slm_block_store<float, 16>(base + 3 * 64, a3);
+            if (M > 4) slm_block_store<float, 16>(base + 4 * 64, a4);
+            if (M > 5) slm_block_store<float, 16>(base + 5 * 64, a5);
+            barrier();
+
+            if (sk < M) {
+                simd<float, 16> acc(0.0f);
+                #pragma unroll
+                for (int s = 0; s < SK; ++s) {
+                    acc += slm_block_load<float, 16>(static_cast<uint32_t>(s * MAX_M + sk) * 64);
+                }
+                if (Bias != nullptr)     acc += simd<float, 16>(load_cached<sycl::half, 16, 32>(Bias + n_tile * 16));
+                if (Residual != nullptr) acc += simd<float, 16>(load_cached<sycl::half, 16, 32>(Residual + static_cast<size_t>(sk) * N + n_tile * 16));
+                sycl::half* dst = Y_out + static_cast<size_t>(sk) * N + n_tile * 16;
+                const int rem = N - n_tile * 16;
+                if (rem >= 16) {
+                    block_store<sycl::half, 16>(dst, simd<sycl::half, 16>(acc));
+                } else {
+                    for (int i = 0; i < rem; ++i) { float v = acc[i]; dst[i] = static_cast<sycl::half>(v); }
+                }
+            }
+        });
+        return;
+    }
+
+    constexpr int SK = 16;
 
     sycl::nd_range<2> ndr(
         sycl::range<2>(static_cast<size_t>(M) * num_n_tiles, SK),
@@ -1391,11 +1658,12 @@ void launch_qwen4_hc_silu_up_mix_q8_b60(
     const int8_t*     W_up_i8,
     const sycl::half* W_up_scales,
     sycl::half*       Mixed_out,
-    int H, int hc, int hc_lr, int M) {
+    int H, int hc, int hc_lr, int M, int lo_stride) {
 
     const int h_tiles = H / 16;
     const int k_tiles = hc_lr / 16;
     const int g_tiles = hc_lr / 32;
+    const int eff_lo_stride = (lo_stride > 0) ? lo_stride : hc_lr;
     const float inv_hc = 1.0f / static_cast<float>(hc);
 
     // Fast batched M >= 1 path for hc == 4: processes 4 tokens per WG, reading W_up ONCE per 4 tokens!
@@ -1422,19 +1690,19 @@ void launch_qwen4_hc_silu_up_mix_q8_b60(
                 simd<float, 16> sc = load_meta<sycl::half, 16, 32>(
                     W_up_scales + (static_cast<size_t>(n_tile) * g_tiles + g) * 16);
 
-                simd<float, 32> x0_raw = simd<float, 32>(load_cached<sycl::half, 32, 64>(Lo + static_cast<size_t>(m_base) * hc_lr + g * 32)) * inv_hc;
+                simd<float, 32> x0_raw = simd<float, 32>(load_cached<sycl::half, 32, 32>(Lo + static_cast<size_t>(m_base) * eff_lo_stride + g * 32)) * inv_hc;
                 simd<float, 32> x0 = x0_raw / (1.0f + exp(-x0_raw));
                 simd<float, 32> x1(0.0f), x2(0.0f), x3(0.0f);
                 if (m_rem > 1) {
-                    simd<float, 32> xr = simd<float, 32>(load_cached<sycl::half, 32, 64>(Lo + static_cast<size_t>(m_base + 1) * hc_lr + g * 32)) * inv_hc;
+                    simd<float, 32> xr = simd<float, 32>(load_cached<sycl::half, 32, 32>(Lo + static_cast<size_t>(m_base + 1) * eff_lo_stride + g * 32)) * inv_hc;
                     x1 = xr / (1.0f + exp(-xr));
                 }
                 if (m_rem > 2) {
-                    simd<float, 32> xr = simd<float, 32>(load_cached<sycl::half, 32, 64>(Lo + static_cast<size_t>(m_base + 2) * hc_lr + g * 32)) * inv_hc;
+                    simd<float, 32> xr = simd<float, 32>(load_cached<sycl::half, 32, 32>(Lo + static_cast<size_t>(m_base + 2) * eff_lo_stride + g * 32)) * inv_hc;
                     x2 = xr / (1.0f + exp(-xr));
                 }
                 if (m_rem > 3) {
-                    simd<float, 32> xr = simd<float, 32>(load_cached<sycl::half, 32, 64>(Lo + static_cast<size_t>(m_base + 3) * hc_lr + g * 32)) * inv_hc;
+                    simd<float, 32> xr = simd<float, 32>(load_cached<sycl::half, 32, 32>(Lo + static_cast<size_t>(m_base + 3) * eff_lo_stride + g * 32)) * inv_hc;
                     x3 = xr / (1.0f + exp(-xr));
                 }
 
@@ -1541,6 +1809,8 @@ template void launch_qwen_w4a16_decode_splitk_b60<4, 32>(sycl::queue&, const syc
 template void launch_qwen_w4a16_decode_splitk_b60<8, 32>(sycl::queue&, const sycl::half*, const uint8_t*, const sycl::half*, const sycl::half*, const sycl::half*, const sycl::half*, sycl::half*, int, int);
 template void launch_qwen_w4a16_decode_splitk_b60<16, 32>(sycl::queue&, const sycl::half*, const uint8_t*, const sycl::half*, const sycl::half*, const sycl::half*, const sycl::half*, sycl::half*, int, int);
 template void launch_qwen_w4a16_decode_splitk_b60<8, 128>(sycl::queue&, const sycl::half*, const uint8_t*, const sycl::half*, const sycl::half*, const sycl::half*, const sycl::half*, sycl::half*, int, int);
+template void launch_qwen_w4a16_decode_nosplit_b60<32>(sycl::queue&, const sycl::half*, const uint8_t*, const sycl::half*, const sycl::half*, const sycl::half*, const sycl::half*, sycl::half*, int, int);
+template void launch_qwen_w4a16_decode_nosplit_b60<128>(sycl::queue&, const sycl::half*, const uint8_t*, const sycl::half*, const sycl::half*, const sycl::half*, const sycl::half*, sycl::half*, int, int);
 template void launch_qwen_w4a16_fused_swiglu_decode_b60<8, 32>(sycl::queue&, const sycl::half*, const uint8_t*, const sycl::half*, const sycl::half*, sycl::half*, int, int);
 template void launch_qwen_w4a16_fused_swiglu_decode_b60<8, 128>(sycl::queue&, const sycl::half*, const uint8_t*, const sycl::half*, const sycl::half*, sycl::half*, int, int);
 template void launch_qwen_moe_swiglu_decode_b60<8, 32>(sycl::queue&, const sycl::half*, const uint8_t* const*, const sycl::half* const*, const sycl::half* const*, const int32_t*, sycl::half*, int, int, bool, int, int);
@@ -1549,6 +1819,7 @@ template void launch_qwen_moe_down_reduce_w4_b60<8, 32>(sycl::queue&, const sycl
 template void launch_qwen_moe_down_reduce_w4_b60<8, 128>(sycl::queue&, const sycl::half*, const uint8_t* const*, const sycl::half* const*, const sycl::half* const*, const int32_t*, const float*, const sycl::half*, sycl::half*, int, int, bool, bool, int, int);
 template void launch_qwen_moe_down_reduce_q6k_b60<8>(sycl::queue&, const sycl::half*, const uint8_t* const*, const uint8_t* const*, const sycl::half* const*, const int32_t*, const float*, const sycl::half*, sycl::half*, int, int, bool, bool, int, int);
 template void launch_qwen_f16_decode_splitk_b60<8>(sycl::queue&, const sycl::half*, const sycl::half*, const sycl::half*, const sycl::half*, sycl::half*, int, int);
+template void launch_qwen_f16_smallm_splitk_b60<8>(sycl::queue&, const sycl::half*, const sycl::half*, const sycl::half*, const sycl::half*, sycl::half*, int, int, int);
 template void launch_qwen_q6k_decode_splitk_b60<8>(sycl::queue&, const sycl::half*, const uint8_t*, const uint8_t*, const sycl::half*, const sycl::half*, const sycl::half*, sycl::half*, int, int);
 template void launch_qwen_q8_0_decode_splitk_b60<8>(sycl::queue&, const sycl::half*, const int8_t*, const sycl::half*, const sycl::half*, const sycl::half*, sycl::half*, int, int);
 template void launch_qwen_q8_0_decode_splitk_b60<16>(sycl::queue&, const sycl::half*, const int8_t*, const sycl::half*, const sycl::half*, const sycl::half*, sycl::half*, int, int);

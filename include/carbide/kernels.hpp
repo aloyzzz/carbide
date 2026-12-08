@@ -278,11 +278,11 @@ void qwen4_hc_write(
 void qwen4_hc_silu_up_mix(
     ExecContext& ctx,
     const half_t* xn,          // [M, hc * H]
-    const half_t* lo,          // [M, hc_lr] (raw output of hc_down, BEFORE silu_div)
+    const half_t* lo,          // [M, lo_stride] (first hc_lr entries per row, BEFORE silu_div)
     const PackedWeightMatrix& W_up, // [hc * H, hc_lr] (Q8_0_B60_VNNI2 fast path, or generic fallback)
     half_t* mixed_out,         // [M, H]
     half_t* gate_scratch,      // [M, hc * H] fallback scratch if M > 1 or non-Q8_0
-    int M, int H, int hc, int hc_lr);
+    int M, int H, int hc, int hc_lr, int lo_stride = 0);
 
 // GPU Two-Stage Argmax over FP16 logits [vocab_size] -> writes winning token ID to out_id[0]
 void argmax_f16(
@@ -507,6 +507,14 @@ void launch_qwen_w4a16_decode_splitk_b60(
     const sycl::half* Bias, const sycl::half* Residual,
     sycl::half* Y_out, int N, int K);
 
+template <int GROUP_SIZE>
+void launch_qwen_w4a16_decode_nosplit_b60(
+    sycl::queue& q,
+    const sycl::half* X, const uint8_t* W_packed,
+    const sycl::half* Scales, const sycl::half* Szps,
+    const sycl::half* Bias, const sycl::half* Residual,
+    sycl::half* Y_out, int N, int K);
+
 template <int SPLIT_K, int GROUP_SIZE>
 void launch_qwen_w4a16_fused_swiglu_decode_b60(
     sycl::queue& q,
@@ -557,6 +565,13 @@ void launch_qwen_f16_decode_splitk_b60(
     const sycl::half* X, const sycl::half* W_f16,
     const sycl::half* Bias, const sycl::half* Residual,
     sycl::half* Y_out, int N, int K);
+
+template <int SPLIT_K>
+void launch_qwen_f16_smallm_splitk_b60(
+    sycl::queue& q,
+    const sycl::half* X, const sycl::half* W_f16,
+    const sycl::half* Bias, const sycl::half* Residual,
+    sycl::half* Y_out, int M, int N, int K);
 
 void launch_qwen_moe_router_topk_b60(
     sycl::queue& q,
@@ -619,7 +634,7 @@ void launch_qwen4_hc_silu_up_mix_q8_b60(
     const int8_t* W_up_i8,
     const sycl::half* W_up_scales,
     sycl::half* Mixed_out,
-    int H, int hc, int hc_lr, int M = 1);
+    int H, int hc, int hc_lr, int M = 1, int lo_stride = 0);
 #endif
 
 } // namespace kernels

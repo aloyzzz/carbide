@@ -524,9 +524,9 @@ bool QwenEngine::init_from_gguf(const std::string& gguf_path, int max_context_ov
             raw_bytes += t.byte_size;
         }
     }
-    if (cfg.mtp_depth > 0 && cfg.vocab_size > 32768) {
-        // Reserve ~45 MiB for pruned-vocab W4 proposal head (32768 x H)
-        raw_bytes += static_cast<uint64_t>(32768) * cfg.hidden_size;
+    if (cfg.mtp_depth > 0 && cfg.vocab_size > 65536) {
+        // Reserve ~85 MiB for FR-Spec W4 proposal head (65536 x H)
+        raw_bytes += static_cast<uint64_t>(65536) * cfg.hidden_size;
     }
     const uint64_t dev_raw_bytes = (raw_bytes > embd_raw_bytes) ? (raw_bytes - embd_raw_bytes) : raw_bytes;
     size_t arena_cap = static_cast<size_t>(static_cast<double>(dev_raw_bytes) * 1.10) + (64ULL * 1024ULL * 1024ULL);
@@ -685,13 +685,14 @@ bool QwenEngine::init_from_gguf(const std::string& gguf_path, int max_context_ov
                 if (fused && fused->dims.size() >= 2 &&
                     static_cast<int>(fused->dims[0]) == hc_dim &&
                     static_cast<int>(fused->dims[1]) == cfg.hc_lowrank + cfg.hc_count) {
+                    // Keep fused [hc_lowrank + hc_count, hc_dim] in out_down (out_inject empty)
+                    // so down + inject execute in a single GEMV/GEMM pass over buf_hc_xn_!
                     const uint8_t* raw = gguf.tensor_data(*fused);
-                    const size_t down_bytes = ggml_matrix_slice_bytes(fused->type, cfg.hc_lowrank, hc_dim);
-                    auto rep_down = repack_gguf_matrix_to_b60(raw, fused->type, cfg.hc_lowrank, hc_dim, pref + "_down.weight");
-                    auto rep_inj  = repack_gguf_matrix_to_b60(raw + down_bytes, fused->type, cfg.hc_count, hc_dim, pref + "_inject.weight");
-                    out_down = rep_down.upload_to_arena(weights_.weight_arena);
-                    out_inj  = rep_inj.upload_to_arena(weights_.weight_arena);
-                    weights_.total_weight_bytes += out_down.total_bytes() + out_inj.total_bytes();
+                    auto rep_fused = repack_gguf_matrix_to_b60(
+                        raw, fused->type, cfg.hc_lowrank + cfg.hc_count, hc_dim, pref + "_down_inject.weight");
+                    out_down = rep_fused.upload_to_arena(weights_.weight_arena);
+                    out_inj  = PackedWeightMatrix{};
+                    weights_.total_weight_bytes += out_down.total_bytes();
                     return true;
                 }
                 return false;
@@ -1031,12 +1032,11 @@ bool QwenEngine::init_from_gguf(const std::string& gguf_path, int max_context_ov
                     static_cast<int>(fused->dims[0]) == hc_dim &&
                     static_cast<int>(fused->dims[1]) == cfg.hc_lowrank + cfg.hc_count) {
                     const uint8_t* raw = mtp_src.tensor_data(*fused);
-                    const size_t down_bytes = ggml_matrix_slice_bytes(fused->type, cfg.hc_lowrank, hc_dim);
-                    auto rep_down = repack_gguf_matrix_to_b60(raw, fused->type, cfg.hc_lowrank, hc_dim, prefix + "_down.weight");
-                    auto rep_inj  = repack_gguf_matrix_to_b60(raw + down_bytes, fused->type, cfg.hc_count, hc_dim, prefix + "_inject.weight");
-                    out_down   = rep_down.upload_to_arena(weights_.weight_arena);
-                    out_inject = rep_inj.upload_to_arena(weights_.weight_arena);
-                    weights_.total_weight_bytes += out_down.total_bytes() + out_inject.total_bytes();
+                    auto rep_fused = repack_gguf_matrix_to_b60(
+                        raw, fused->type, cfg.hc_lowrank + cfg.hc_count, hc_dim, prefix + "_down_inject.weight");
+                    out_down   = rep_fused.upload_to_arena(weights_.weight_arena);
+                    out_inject = PackedWeightMatrix{};
+                    weights_.total_weight_bytes += out_down.total_bytes();
                     return true;
                 }
                 return false;
@@ -1149,14 +1149,14 @@ bool QwenEngine::init_from_gguf(const std::string& gguf_path, int max_context_ov
             mtp.ffn_down    = mlw.w_down;
         }
 
-        // FR-Spec Frequency-Ranked W4 Draft LM Head (32,768 rows = ~40 MiB VRAM):
-        // Explicitly unions ALL special/EOS/chat tokens with top-32K BPE-rank tokens so
-        // draft lm_head drops ~10x in weight traffic while full-vocab verify stays exact!
+        // FR-Spec Frequency-Ranked W4 Draft LM Head (65,536 rows = ~80 MiB VRAM):
+        // Explicitly unions ALL special/EOS/chat tokens with top-64K BPE-rank tokens so
+        // draft lm_head drops ~6x in weight traffic (~0.35 ms/call) with high coverage!
         mtp.has_draft_lm_head = false;
         const auto* t_lm_raw = gguf.find_tensor("output.weight");
         if (!t_lm_raw) t_lm_raw = gguf.find_tensor("token_embd.weight");
-        if (t_lm_raw && cfg.vocab_size > 32768 && (cfg.hidden_size % 256 == 0)) {
-            constexpr int DRAFT_V = 32768;
+        if (t_lm_raw && cfg.vocab_size > 65536 && (cfg.hidden_size % 256 == 0)) {
+            constexpr int DRAFT_V = 65536;
             const int V = cfg.vocab_size;
             const int H = cfg.hidden_size;
             std::vector<uint8_t> picked(V, 0);
@@ -1384,9 +1384,10 @@ void QwenEngine::init_scratch_and_kv() {
     }
     if (any_hc || cfg.arch == QwenArch::QWEN4_HYBRID) {
         const int ple_hist_rows = std::max(1, (cfg.ple_conv_kernel - 1) * cfg.ple_ngram_size);
+        const int hc_lo_cap = ((hc_lr + cfg.hc_count + 15) / 16) * 16;
         buf_hc_R_      = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * hc_dim);
         buf_hc_xn_     = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * hc_dim);
-        buf_hc_lo_     = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * hc_lr);
+        buf_hc_lo_     = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * hc_lo_cap);
         buf_hc_gate_   = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * hc_dim);
         buf_hc_inj_    = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * std::max(16, cfg.hc_count));
         buf_shexp_out_ = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * H);
@@ -1401,7 +1402,8 @@ void QwenEngine::init_scratch_and_kv() {
     host_ple_emb_.resize(static_cast<size_t>(chunk) * H);
     host_ple_row_.resize(std::max(1, cfg.ple_head_dim));
     if (ple_table_data_ != nullptr && cfg.ple_head_dim == 128) {
-        ple_row_cache_.assign(32768, PLECacheEntry{});
+        // 1M direct-mapped slots x 264 B = ~264 MiB host RAM cache for hot PLE n-grams
+        ple_row_cache_.assign(1048576, PLECacheEntry{});
     }
     ple_prefetch_count_ = 0;
     decode_graph_.reset();
@@ -1727,8 +1729,10 @@ void QwenEngine::run_layer_weights(
         if (lw.has_hc) {
             kernels::qwen4_hc_stream_rmsnorm(ctx_, buf_hc_R_, lw.hc_attn_norm, buf_hc_xn_, M, H, cfg.hc_count, cfg.rms_norm_eps);
             kernels::linear_forward(ctx_, buf_hc_xn_, lw.hc_attn_down, nullptr, buf_hc_lo_, M);
-            kernels::qwen4_hc_silu_up_mix(ctx_, buf_hc_xn_, buf_hc_lo_, lw.hc_attn_up, buf_x_norm_, buf_hc_gate_, M, H, cfg.hc_count, cfg.hc_lowrank);
-            kernels::linear_forward(ctx_, buf_hc_xn_, lw.hc_attn_inject, nullptr, buf_hc_inj_, M);
+            kernels::qwen4_hc_silu_up_mix(ctx_, buf_hc_xn_, buf_hc_lo_, lw.hc_attn_up, buf_x_norm_, buf_hc_gate_, M, H, cfg.hc_count, cfg.hc_lowrank, lw.hc_attn_down.N);
+            if (lw.hc_attn_inject.data) {
+                kernels::linear_forward(ctx_, buf_hc_xn_, lw.hc_attn_inject, nullptr, buf_hc_inj_, M);
+            }
         } else {
             kernels::fused_rmsnorm(
                 ctx_, buf_x_, lw.input_layernorm, buf_x_norm_, nullptr, nullptr,
@@ -1833,7 +1837,9 @@ void QwenEngine::run_layer_weights(
         ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::O_PROJ_HC_WRITE);
         if (lw.has_hc) {
             kernels::linear_forward(ctx_, buf_attn_out_, lw.w_o, nullptr, buf_x_, M);
-            kernels::qwen4_hc_write(ctx_, buf_hc_R_, buf_x_, buf_hc_inj_, M, H, cfg.hc_count, lw.hc_attn_inject.N);
+            const half_t* inj_ptr = lw.hc_attn_inject.data ? buf_hc_inj_ : (buf_hc_lo_ + cfg.hc_lowrank);
+            const int inj_stride  = lw.hc_attn_inject.data ? lw.hc_attn_inject.N : lw.hc_attn_down.N;
+            kernels::qwen4_hc_write(ctx_, buf_hc_R_, buf_x_, inj_ptr, M, H, cfg.hc_count, inj_stride);
         } else {
             kernels::linear_forward(ctx_, buf_attn_out_, lw.w_o, buf_x_, buf_x_, M);
         }
@@ -1845,8 +1851,10 @@ void QwenEngine::run_layer_weights(
         if (lw.has_hc) {
             kernels::qwen4_hc_stream_rmsnorm(ctx_, buf_hc_R_, lw.hc_ffn_norm, buf_hc_xn_, M, H, cfg.hc_count, cfg.rms_norm_eps);
             kernels::linear_forward(ctx_, buf_hc_xn_, lw.hc_ffn_down, nullptr, buf_hc_lo_, M);
-            kernels::qwen4_hc_silu_up_mix(ctx_, buf_hc_xn_, buf_hc_lo_, lw.hc_ffn_up, buf_x_norm_, buf_hc_gate_, M, H, cfg.hc_count, cfg.hc_lowrank);
-            kernels::linear_forward(ctx_, buf_hc_xn_, lw.hc_ffn_inject, nullptr, buf_hc_inj_, M);
+            kernels::qwen4_hc_silu_up_mix(ctx_, buf_hc_xn_, buf_hc_lo_, lw.hc_ffn_up, buf_x_norm_, buf_hc_gate_, M, H, cfg.hc_count, cfg.hc_lowrank, lw.hc_ffn_down.N);
+            if (lw.hc_ffn_inject.data) {
+                kernels::linear_forward(ctx_, buf_hc_xn_, lw.hc_ffn_inject, nullptr, buf_hc_inj_, M);
+            }
         } else {
             kernels::fused_rmsnorm(
                 ctx_, buf_x_, lw.post_attn_layernorm, buf_x_norm_, nullptr, nullptr,
@@ -1907,7 +1915,9 @@ void QwenEngine::run_layer_weights(
 
     if (lw.has_hc) {
         ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::HC_POST_FFN_WRITE);
-        kernels::qwen4_hc_write(ctx_, buf_hc_R_, buf_x_, buf_hc_inj_, M, H, cfg.hc_count, lw.hc_ffn_inject.N);
+        const half_t* inj_ptr = lw.hc_ffn_inject.data ? buf_hc_inj_ : (buf_hc_lo_ + cfg.hc_lowrank);
+        const int inj_stride  = lw.hc_ffn_inject.data ? lw.hc_ffn_inject.N : lw.hc_ffn_down.N;
+        kernels::qwen4_hc_write(ctx_, buf_hc_R_, buf_x_, inj_ptr, M, H, cfg.hc_count, inj_stride);
     }
 }
 
@@ -2829,7 +2839,13 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
     }
     diag_phase_ = DiagPhase::PREFILL;
 
-    const int eff_mtp = (mtp_depth_override >= 0) ? mtp_depth_override : weights_.config.mtp_depth;
+    int eff_mtp = (mtp_depth_override >= 0) ? mtp_depth_override : weights_.config.mtp_depth;
+    if (weights_.config.arch == QwenArch::QWEN4_HYBRID && eff_mtp > 0) {
+        // Verify batch of M = k_draft + 1 needs ring_size >= k_draft + 2 so
+        // dst_slots[k_draft] never wraps onto committed_slot or spec_slot(0).
+        const int max_gdn_mtp = (gdn_pool_.ring_size > 2) ? static_cast<int>(gdn_pool_.ring_size - 2) : 0;
+        if (eff_mtp > max_gdn_mtp) eff_mtp = max_gdn_mtp;
+    }
     const bool use_mtp = (eff_mtp > 0 && weights_.mtp_head.enabled && max_new_tokens > 1);
     stats_out.mtp_depth = use_mtp ? eff_mtp : 0;
 
@@ -3062,6 +3078,11 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
             mtp_kv_seq_len_   = pos;
             if (weights_.config.arch == QwenArch::QWEN4_HYBRID) {
                 gdn_pool_.committed_slot = gdn_pool_.spec_slot(static_cast<uint32_t>(accepted));
+            }
+            // Restore exact committed rolling 2-token PLE history (prevents rejected drafts from corrupting next step!)
+            if (ple_table_data_ != nullptr && out.size() >= 2) {
+                ple_prev_tokens_[0] = (out.size() >= 3) ? out[out.size() - 3] : -1;
+                ple_prev_tokens_[1] = out[out.size() - 2];
             }
             if (diag_on) {
                 double pr_ms = elapsed_ms(t_pr0);
