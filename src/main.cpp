@@ -1097,6 +1097,7 @@ int main(int argc, char** argv) {
         bool strict_vram = false;
         int max_context = 512;
         float mtp_conf = 0.0f;
+        float mtp_evict_alpha = 0.0f;
 
         for (int i = 2; i < argc; ++i) {
             std::string arg = argv[i];
@@ -1104,6 +1105,7 @@ int main(int argc, char** argv) {
             else if (arg == "--port" && i + 1 < argc) srv.port = std::stoi(argv[++i]);
             else if (arg == "--mtp-depth" && i + 1 < argc) srv.mtp_depth = std::stoi(argv[++i]);
             else if (arg == "--mtp-conf" && i + 1 < argc) mtp_conf = std::stof(argv[++i]);
+            else if (arg == "--mtp-evict-alpha" && i + 1 < argc) mtp_evict_alpha = std::stof(argv[++i]);
             else if (arg == "--mtp-model" && i + 1 < argc) mtp_model_path = argv[++i];
             else if (arg == "--max-context" && i + 1 < argc) max_context = std::stoi(argv[++i]);
             else if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
@@ -1160,6 +1162,7 @@ int main(int argc, char** argv) {
         std::cout << engine.vram_and_roofline_report() << std::endl;
         engine.set_diagnose_level(srv.diagnose_level);
         if (mtp_conf > 0.0f) engine.set_mtp_conf_threshold(mtp_conf);
+        if (mtp_evict_alpha > 0.0f) engine.set_mtp_evict_alpha(mtp_evict_alpha);
         return carbide::run_http_server(engine, srv);
     }
 
@@ -1172,6 +1175,7 @@ int main(int argc, char** argv) {
         bool strict_vram = false;
         int mtp_depth = 3;
         float mtp_conf = 0.0f;
+        float mtp_evict_alpha = 0.0f;
         int max_context = 2048;
         int max_tokens = 32;
         int prompt_len = 64;
@@ -1183,6 +1187,7 @@ int main(int argc, char** argv) {
             else if (arg == "--mtp-model" && i + 1 < argc) mtp_model_path = argv[++i];
             else if (arg == "--mtp-depth" && i + 1 < argc) mtp_depth = std::stoi(argv[++i]);
             else if (arg == "--mtp-conf" && i + 1 < argc) mtp_conf = std::stof(argv[++i]);
+            else if (arg == "--mtp-evict-alpha" && i + 1 < argc) mtp_evict_alpha = std::stof(argv[++i]);
             else if (arg == "--max-context" && i + 1 < argc) max_context = std::stoi(argv[++i]);
             else if (arg == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
             else if (arg == "--prompt-tokens" && i + 1 < argc) prompt_len = std::stoi(argv[++i]);
@@ -1218,6 +1223,7 @@ int main(int argc, char** argv) {
         }
         std::cout << engine.vram_and_roofline_report() << std::endl;
         if (mtp_conf > 0.0f) engine.set_mtp_conf_threshold(mtp_conf);
+        if (mtp_evict_alpha > 0.0f) engine.set_mtp_evict_alpha(mtp_evict_alpha);
 
         std::vector<int32_t> prompt;
         prompt.reserve(prompt_len);

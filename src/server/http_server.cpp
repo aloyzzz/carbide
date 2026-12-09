@@ -253,6 +253,8 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
         } else if (method == "POST" && path == "/v1/chat/completions") {
             std::string prompt_text = extract_last_message_content(body);
             double max_tok_d = 64.0, temp_d = 0.0, top_p_d = 0.95, top_k_d = 20.0, pen_d = 0.0, mtp_d = cfg.mtp_depth;
+            double mtp_conf_d = engine.mtp_conf_threshold();
+            double mtp_evict_d = engine.mtp_evict_alpha();
             double diag_lvl_d = static_cast<double>(static_cast<int>(cfg.diagnose_level));
             bool stream_req = false;
             bool diag_bool = false;
@@ -263,6 +265,8 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
             extract_json_number(body, "top_k", top_k_d);
             extract_json_number(body, "presence_penalty", pen_d);
             extract_json_number(body, "mtp_depth", mtp_d);
+            extract_json_number(body, "mtp_conf", mtp_conf_d);
+            extract_json_number(body, "mtp_evict_alpha", mtp_evict_d);
             extract_json_bool(body, "stream", stream_req);
             if (extract_json_bool(body, "diagnose", diag_bool)) {
                 diag_lvl_d = diag_bool ? 1.0 : 0.0;
@@ -276,7 +280,11 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
             int req_mtp    = std::clamp(static_cast<int>(mtp_d), 0, 8);
             DiagnoseLevel req_diag = static_cast<DiagnoseLevel>(std::clamp(static_cast<int>(diag_lvl_d), 0, 2));
             DiagnoseLevel prev_diag = engine.diagnose_level();
+            float prev_conf  = engine.mtp_conf_threshold();
+            float prev_evict = engine.mtp_evict_alpha();
             engine.set_diagnose_level(req_diag);
+            engine.set_mtp_conf_threshold(static_cast<float>(mtp_conf_d));
+            engine.set_mtp_evict_alpha(static_cast<float>(mtp_evict_d));
 
             SamplingConfig sc;
             sc.temperature      = static_cast<float>(temp_d);
@@ -329,6 +337,8 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                 }
                 foss << "}\n\n";
                 engine.set_diagnose_level(prev_diag);
+                engine.set_mtp_conf_threshold(prev_conf);
+                engine.set_mtp_evict_alpha(prev_evict);
                 send_http_chunk(client_fd, foss.str());
                 send_http_chunk(client_fd, "data: [DONE]\n\n");
                 send_all_bytes(client_fd, "0\r\n\r\n", 5);
@@ -381,6 +391,8 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
             }
             oss << "}";
             engine.set_diagnose_level(prev_diag);
+            engine.set_mtp_conf_threshold(prev_conf);
+            engine.set_mtp_evict_alpha(prev_evict);
             send_http_response(client_fd, 200, "OK", oss.str());
             }
         } else {

@@ -101,6 +101,8 @@ public:
     // Dynamic MTP confidence cutoff: stop drafting early when max_prob < threshold (0.0 = disabled)
     void set_mtp_conf_threshold(float thresh) { mtp_conf_threshold_ = thresh; }
     float mtp_conf_threshold() const { return mtp_conf_threshold_; }
+    void set_mtp_evict_alpha(float alpha) { mtp_evict_alpha_ = alpha; }
+    float mtp_evict_alpha() const { return mtp_evict_alpha_; }
     bool mtp_enabled() const { return weights_.mtp_head.enabled; }
 
     // Two-level performance diagnosis mode (OFF, SUMMARY=graph-preserving, OPS=GPU-synced per-op)
@@ -174,7 +176,8 @@ private:
     int32_t forward_decode_sampled(int32_t token_id, int pos, const SamplingConfig& sampling, uint64_t& rng_state);
     void lookup_embeddings_to_device(const int32_t* tokens, int M, half_t* dst_device);
     int32_t mtp_draft_next(int32_t token_id, int mtp_pos, half_t* h_state_inout, float* out_max_prob = nullptr);
-    std::vector<int32_t> mtp_draft_k(int32_t first_token_id, int start_pos, int k_draft, half_t* h_state_inout);
+    std::vector<int32_t> mtp_draft_k(int32_t first_token_id, int start_pos, int k_draft, half_t* h_state_inout,
+                                     std::vector<float>* out_confs = nullptr);
     void flush_pending_gdn_specla();
 
 #ifdef CARBIDE_USE_SYCL
@@ -244,6 +247,7 @@ private:
     half_t*  buf_mtp_eh_       = nullptr; // [2 * H] concat [norm(emb), norm(h)]
     half_t*  buf_mtp_tmp_      = nullptr; // [H]
     int32_t* buf_mtp_draft_ids_= nullptr; // [MAX_VERIFY_SPEC] on-device multi-step draft output IDs
+    float*   buf_mtp_draft_confs_ = nullptr; // [MAX_VERIFY_SPEC] on-device multi-step draft max_prob scalars
     int32_t* buf_mtp_step_pos_ = nullptr; // [MAX_VERIFY_SPEC] on-device per-step KV positions for k-step graph
     // Qwen4 QSA long-context sparse indexer scratch (active when seq_len > 2560)
     int8_t*  buf_qsa_k_blk_    = nullptr; // [max_qsa_blocks, 128]
@@ -320,6 +324,9 @@ private:
     std::array<bool, VERIFY_GRAPH_CACHE_MAX> mtp_draft_k_graph_ok_{};
     bool force_mtp_mismatch_     = false;
     float mtp_conf_threshold_    = 0.0f;
+    float mtp_evict_alpha_       = 0.0f;
+    std::array<double, VERIFY_GRAPH_CACHE_MAX + 1> verify_cost_ema_ms_{};
+    double draft_cost_ema_ms_    = 0.0;
 
     DiagnoseLevel  diagnose_level_ = DiagnoseLevel::OFF;
     DiagPhase      diag_phase_     = DiagPhase::PREFILL;

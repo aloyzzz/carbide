@@ -158,7 +158,9 @@ struct DiagnoseReport {
     double mtp_verify_d2h_ms   = 0.0;
     double mtp_promote_ms      = 0.0;
 
-    std::array<int, 9> mtp_accept_hist{};
+    std::array<int, 9>    mtp_accept_hist{};
+    std::array<int, 16>   mtp_verify_m_hist{};
+    std::array<double, 16> mtp_verify_m_ms{};
     std::vector<DiagMTPStepTrace> step_traces;
 
     // Level 2: Per-phase, per-op GPU-synchronized buckets
@@ -247,6 +249,18 @@ struct DiagnoseReport {
                 oss << k << "/" << stats.mtp_depth << "=" << mtp_accept_hist[k] << "  ";
             }
             oss << "\n";
+            bool any_m_hist = false;
+            for (int m = 1; m < 16; ++m) if (mtp_verify_m_hist[m] > 0) { any_m_hist = true; break; }
+            if (any_m_hist) {
+                oss << "    verify_M_hist:        ";
+                for (int m = 1; m < 16; ++m) {
+                    if (mtp_verify_m_hist[m] > 0) {
+                        double avg_m = mtp_verify_m_ms[m] / mtp_verify_m_hist[m];
+                        oss << "M=" << m << ":" << mtp_verify_m_hist[m] << "(" << avg_m << "ms)  ";
+                    }
+                }
+                oss << "\n";
+            }
         } else if (m1_steps > 0) {
             auto pct = [&](double ms) { return (stats.decode_ms > 0.0) ? (ms * 100.0 / stats.decode_ms) : 0.0; };
             oss << "\n  [M=1 Decode Breakdown] steps=" << m1_steps

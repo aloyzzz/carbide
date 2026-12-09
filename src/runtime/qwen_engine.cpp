@@ -1527,6 +1527,7 @@ void QwenEngine::init_scratch_and_kv() {
     buf_mtp_eh_       = scratch_arena_.alloc<half_t>(static_cast<size_t>(64) * ((cfg.hc_count > 1) ? cfg.hc_count : 1) * 2 * H);
     buf_mtp_tmp_      = scratch_arena_.alloc<half_t>(mtp_h_elems);
     buf_mtp_draft_ids_= scratch_arena_.alloc<int32_t>(MAX_VERIFY_SPEC);
+    buf_mtp_draft_confs_ = scratch_arena_.alloc<float>(MAX_VERIFY_SPEC);
     buf_mtp_step_pos_ = scratch_arena_.alloc<int32_t>(MAX_VERIFY_SPEC);
     if (cfg.arch == QwenArch::QWEN4_HYBRID) {
         qsa_max_blocks_ = std::max(1, (cfg.max_seq_len + 3) / 4);
@@ -1629,6 +1630,9 @@ void QwenEngine::init_scratch_and_kv() {
     mtp_draft_graph_ok_    = false;
     mtp_draft_k_graph_tried_.fill(false);
     mtp_draft_k_graph_ok_.fill(false);
+    // Seed empirical B60 per-M verify latency priors (updated via EMA during steady-state replays)
+    verify_cost_ema_ms_ = {0.0, 12.5, 14.0, 15.2, 16.3, 17.6, 19.0, 20.5, 22.0};
+    draft_cost_ema_ms_  = 0.0;
     clear_prefix_cache();
 }
 
@@ -3151,7 +3155,9 @@ int32_t QwenEngine::mtp_draft_next(int32_t token_id, int mtp_pos, half_t* h_stat
     return best;
 }
 
-std::vector<int32_t> QwenEngine::mtp_draft_k(int32_t first_token_id, int start_pos, int k_draft, half_t* h_state_inout) {
+std::vector<int32_t> QwenEngine::mtp_draft_k(
+    int32_t first_token_id, int start_pos, int k_draft, half_t* h_state_inout,
+    std::vector<float>* out_confs) {
     const auto& cfg = weights_.config;
     const auto& mtp = weights_.mtp_head;
     const int H = cfg.hidden_size;
@@ -3215,7 +3221,7 @@ std::vector<int32_t> QwenEngine::mtp_draft_k(int32_t first_token_id, int start_p
             kernels::linear_argmax_forward(
                 ctx_, buf_x_norm_, draft_head, buf_logits_,
                 1, draft_vocab, buf_argmax_val_, buf_argmax_idx_, buf_mtp_draft_ids_ + d,
-                nullptr, nullptr);
+                buf_argmax_sum_, buf_mtp_draft_confs_ ? (buf_mtp_draft_confs_ + d) : nullptr);
         }
     };
 
@@ -3248,6 +3254,15 @@ std::vector<int32_t> QwenEngine::mtp_draft_k(int32_t first_token_id, int start_p
 
     int32_t raw_ids[MAX_VERIFY_SPEC];
     scratch_arena_.copy_to_host(raw_ids, buf_mtp_draft_ids_, static_cast<size_t>(k_draft) * sizeof(int32_t));
+    if (out_confs != nullptr) {
+        float raw_confs[MAX_VERIFY_SPEC];
+        if (buf_mtp_draft_confs_ != nullptr) {
+            scratch_arena_.copy_to_host(raw_confs, buf_mtp_draft_confs_, static_cast<size_t>(k_draft) * sizeof(float));
+        } else {
+            for (int d = 0; d < k_draft; ++d) raw_confs[d] = 1.0f;
+        }
+        out_confs->assign(raw_confs, raw_confs + k_draft);
+    }
     if (diag_on) {
         diag_report_.mtp_draft_d2h_ms += elapsed_ms(t0);
         diag_report_.mtp_draft_calls += k_draft;
@@ -3509,7 +3524,6 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
             }
             const auto& mtp = weights_.mtp_head;
             const bool can_use_k_graph =
-                (mtp_conf_threshold_ <= 0.0f) &&
                 !force_mtp_mismatch_ &&
                 (diagnose_level_ != DiagnoseLevel::OPS) &&
                 (k_draft >= 2) &&
@@ -3517,8 +3531,45 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
                 ((mtp.has_draft_lm_head && mtp.has_draft_token_embd) || (!weights_.token_embd_on_host && !mtp.has_draft_lm_head));
 
             if (can_use_k_graph) {
-                auto drafted = mtp_draft_k(cur_tok, pos, k_draft, buf_mtp_h_);
-                for (int d = 0; d < k_draft; ++d) {
+                const bool want_trim = (mtp_evict_alpha_ > 0.0f) || (mtp_conf_threshold_ > 0.0f);
+                const bool dr_was_tried = mtp_draft_k_graph_tried_[k_draft];
+                std::vector<float> draft_confs;
+                auto drafted = mtp_draft_k(cur_tok, pos, k_draft, buf_mtp_h_, want_trim ? &draft_confs : nullptr);
+                double cur_dr_ms = std::chrono::duration<double, std::milli>(clock::now() - t_dr0).count();
+                if (dr_was_tried) {
+                    if (draft_cost_ema_ms_ <= 0.0) draft_cost_ema_ms_ = cur_dr_ms;
+                    else draft_cost_ema_ms_ = 0.85 * draft_cost_ema_ms_ + 0.15 * cur_dr_ms;
+                }
+                int k_eff = k_draft;
+                if (mtp_evict_alpha_ > 0.0f && static_cast<int>(draft_confs.size()) == k_draft) {
+                    // EVICT cost-aware prefix trimming: maximize E[T(k)] / (T_draft(k_max) + C_verify(k + 1))
+                    const double t_dr = (draft_cost_ema_ms_ > 0.0) ? draft_cost_ema_ms_ : (0.52 * k_draft);
+                    double best_rate = -1.0;
+                    double exp_tok = 1.0;
+                    double cum_p   = 1.0;
+                    for (int k = 1; k <= k_draft; ++k) {
+                        double q = std::clamp(static_cast<double>(draft_confs[k - 1]), 1e-4, 1.0);
+                        cum_p *= std::pow(q, static_cast<double>(mtp_evict_alpha_));
+                        exp_tok += cum_p;
+                        double c_ver = (k + 1 <= VERIFY_GRAPH_CACHE_MAX) ? verify_cost_ema_ms_[k + 1] : (14.0 + 1.2 * k);
+                        double rate = exp_tok / (t_dr + c_ver);
+                        if (rate > best_rate) {
+                            best_rate = rate;
+                            k_eff = k;
+                        }
+                    }
+                } else if (mtp_conf_threshold_ > 0.0f && static_cast<int>(draft_confs.size()) == k_draft) {
+                    // Post-draft static threshold trimming (single-submit graph, minimum k_eff = 1)
+                    k_eff = 1;
+                    for (int d = 0; d < k_draft; ++d) {
+                        if (draft_confs[d] < mtp_conf_threshold_) {
+                            k_eff = std::max(1, d);
+                            break;
+                        }
+                        k_eff = d + 1;
+                    }
+                }
+                for (int d = 0; d < k_eff; ++d) {
                     int32_t d_tok = drafted[d];
                     verify_batch.push_back(d_tok);
                     if (ple_table_data_ != nullptr) {
@@ -3553,6 +3604,8 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
 
             // Batched target verification over M = k_draft + 1 tokens in ONE forward pass
             // Always samples on GPU (including presence_penalty) and reads back only M * 4 bytes (16 bytes for M=4)!
+            const int M_ver = k_draft + 1;
+            const bool ver_was_tried = (M_ver >= 1 && M_ver <= VERIFY_GRAPH_CACHE_MAX) ? verify_graph_tried_[M_ver] : false;
             int accepted = 0;
             int32_t next_tok = 0;
             {
@@ -3593,6 +3646,9 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
             auto t_vf1 = clock::now();
             double dr_ms = std::chrono::duration<double, std::milli>(t_dr1 - t_dr0).count();
             double vf_ms = std::chrono::duration<double, std::milli>(t_vf1 - t_dr1).count();
+            if (ver_was_tried && M_ver >= 1 && M_ver <= VERIFY_GRAPH_CACHE_MAX && diagnose_level_ != DiagnoseLevel::OPS) {
+                verify_cost_ema_ms_[M_ver] = 0.85 * verify_cost_ema_ms_[M_ver] + 0.15 * vf_ms;
+            }
             if (stats_out.mtp_steps <= 3) {
                 std::cout << "[carbide] MTP step " << stats_out.mtp_steps
                           << ": draft=" << std::fixed << std::setprecision(2) << dr_ms
@@ -3632,6 +3688,10 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
                 diag_report_.mtp_promote_ms      += pr_ms;
                 int bin = std::clamp(accepted, 0, 8);
                 diag_report_.mtp_accept_hist[bin] += 1;
+                if (M_ver >= 1 && M_ver < 16) {
+                    diag_report_.mtp_verify_m_hist[M_ver] += 1;
+                    diag_report_.mtp_verify_m_ms[M_ver]   += vf_ms;
+                }
                 if (diag_report_.step_traces.size() < 32) {
                     diag_report_.step_traces.push_back(
                         DiagMTPStepTrace{stats_out.mtp_steps, k_draft, accepted, dr_ms, vf_ms, pr_ms});
