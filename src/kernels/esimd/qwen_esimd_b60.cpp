@@ -204,7 +204,7 @@ inline void load_w4_swiglu_group_meta_h(
 }
 
 // Unpack 256B W4_B60_VNNI2_G32 [16(d_pair), 16(n)] nibbles -> 512B int8 VNNI-4 [8(s), 16(n), 4(k)]
-inline simd<int8_t, 512> unpack_w4_vnni2_to_vnni4_i8(const simd<uint8_t, 256>& raw) SYCL_ESIMD_FUNCTION {
+inline simd<int8_t, 512> unpack_w4_vnni2_to_vnni4_i8(simd<uint8_t, 256> raw) SYCL_ESIMD_FUNCTION {
     simd<int8_t, 512> out;
     #pragma unroll
     for (int s = 0; s < 8; ++s) {
@@ -1488,14 +1488,14 @@ void launch_moe_grouped_swiglu_b60(
                             auto bu = unpack_w4_to_vnni2(raw0_cur.select<128, 1>(128), sc_u, szp_u);
                             if (rem == 1) {
                                 simd<sycl::half, 16> a1 = load_cached<sycl::half, 16, 32>(row_ptrs[0] + k_off);
-                                gate_acc.template select<16, 1>(0) = xmx::dpas<8, 1, float>(gate_acc.template select<16, 1>(0), bg, a1);
-                                up_acc.template select<16, 1>(0)   = xmx::dpas<8, 1, float>(up_acc.template select<16, 1>(0),   bu, a1);
+                                gate_acc.template select<16, 1>(0) = xmx::dpas<8, 1, float>(simd<float, 16>(gate_acc.template select<16, 1>(0)), bg, a1);
+                                up_acc.template select<16, 1>(0)   = xmx::dpas<8, 1, float>(simd<float, 16>(up_acc.template select<16, 1>(0)),   bu, a1);
                             } else if (rem == 2) {
                                 simd<sycl::half, 32> a2;
                                 a2.select<16, 1>(0)  = load_cached<sycl::half, 16, 32>(row_ptrs[0] + k_off);
                                 a2.select<16, 1>(16) = load_cached<sycl::half, 16, 32>(row_ptrs[1] + k_off);
-                                gate_acc.template select<32, 1>(0) = xmx::dpas<8, 2, float>(gate_acc.template select<32, 1>(0), bg, a2);
-                                up_acc.template select<32, 1>(0)   = xmx::dpas<8, 2, float>(up_acc.template select<32, 1>(0),   bu, a2);
+                                gate_acc.template select<32, 1>(0) = xmx::dpas<8, 2, float>(simd<float, 32>(gate_acc.template select<32, 1>(0)), bg, a2);
+                                up_acc.template select<32, 1>(0)   = xmx::dpas<8, 2, float>(simd<float, 32>(up_acc.template select<32, 1>(0)),   bu, a2);
                             } else {
                                 simd<sycl::half, RC_SM * 16> a_tile(0);
                                 #pragma unroll
@@ -1525,14 +1525,14 @@ void launch_moe_grouped_swiglu_b60(
                             auto bu = unpack_w4_to_vnni2(raw1_cur.select<128, 1>(128), sc_u, szp_u);
                             if (rem == 1) {
                                 simd<sycl::half, 16> a1 = load_cached<sycl::half, 16, 32>(row_ptrs[0] + k_off);
-                                gate_acc.template select<16, 1>(0) = xmx::dpas<8, 1, float>(gate_acc.template select<16, 1>(0), bg, a1);
-                                up_acc.template select<16, 1>(0)   = xmx::dpas<8, 1, float>(up_acc.template select<16, 1>(0),   bu, a1);
+                                gate_acc.template select<16, 1>(0) = xmx::dpas<8, 1, float>(simd<float, 16>(gate_acc.template select<16, 1>(0)), bg, a1);
+                                up_acc.template select<16, 1>(0)   = xmx::dpas<8, 1, float>(simd<float, 16>(up_acc.template select<16, 1>(0)),   bu, a1);
                             } else if (rem == 2) {
                                 simd<sycl::half, 32> a2;
                                 a2.select<16, 1>(0)  = load_cached<sycl::half, 16, 32>(row_ptrs[0] + k_off);
                                 a2.select<16, 1>(16) = load_cached<sycl::half, 16, 32>(row_ptrs[1] + k_off);
-                                gate_acc.template select<32, 1>(0) = xmx::dpas<8, 2, float>(gate_acc.template select<32, 1>(0), bg, a2);
-                                up_acc.template select<32, 1>(0)   = xmx::dpas<8, 2, float>(up_acc.template select<32, 1>(0),   bu, a2);
+                                gate_acc.template select<32, 1>(0) = xmx::dpas<8, 2, float>(simd<float, 32>(gate_acc.template select<32, 1>(0)), bg, a2);
+                                up_acc.template select<32, 1>(0)   = xmx::dpas<8, 2, float>(simd<float, 32>(up_acc.template select<32, 1>(0)),   bu, a2);
                             } else {
                                 simd<sycl::half, RC_SM * 16> a_tile(0);
                                 #pragma unroll
@@ -1824,14 +1824,14 @@ void launch_moe_grouped_down_w4_b60(
                             if (rem == 1) {
                                 simd<sycl::half, 16> a1 = load_cached<sycl::half, 16, 32>(
                                     inter_buf + static_cast<size_t>(start) * ffn_dim + k_off);
-                                acc0.template select<16, 1>(0) = xmx::dpas<8, 1, float>(acc0.template select<16, 1>(0), b0, a1);
-                                acc1.template select<16, 1>(0) = xmx::dpas<8, 1, float>(acc1.template select<16, 1>(0), b1, a1);
+                                acc0.template select<16, 1>(0) = xmx::dpas<8, 1, float>(simd<float, 16>(acc0.template select<16, 1>(0)), b0, a1);
+                                acc1.template select<16, 1>(0) = xmx::dpas<8, 1, float>(simd<float, 16>(acc1.template select<16, 1>(0)), b1, a1);
                             } else if (rem == 2) {
                                 simd<sycl::half, 32> a2;
                                 a2.select<16, 1>(0)  = load_cached<sycl::half, 16, 32>(inter_buf + static_cast<size_t>(start) * ffn_dim + k_off);
                                 a2.select<16, 1>(16) = load_cached<sycl::half, 16, 32>(inter_buf + static_cast<size_t>(start + 1) * ffn_dim + k_off);
-                                acc0.template select<32, 1>(0) = xmx::dpas<8, 2, float>(acc0.template select<32, 1>(0), b0, a2);
-                                acc1.template select<32, 1>(0) = xmx::dpas<8, 2, float>(acc1.template select<32, 1>(0), b1, a2);
+                                acc0.template select<32, 1>(0) = xmx::dpas<8, 2, float>(simd<float, 32>(acc0.template select<32, 1>(0)), b0, a2);
+                                acc1.template select<32, 1>(0) = xmx::dpas<8, 2, float>(simd<float, 32>(acc1.template select<32, 1>(0)), b1, a2);
                             } else {
                                 simd<sycl::half, RC_SM * 16> a_tile(0);
                                 #pragma unroll

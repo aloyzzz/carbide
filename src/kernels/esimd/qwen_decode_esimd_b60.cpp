@@ -593,12 +593,13 @@ void launch_qwen_w4a16_decode_nosplit_batch_b60(
                         simd<uint8_t, 16> packed = raw_cur.select<16, 1>(d * 16);
                         simd<float, 16> we = simd<float, 16>(packed & 0x0F);
                         simd<float, 16> wo = simd<float, 16>(packed >> 4);
-                        q0 += xp0[2 * d] * we + xp0[2 * d + 1] * wo;
-                        if (M > 1) q1 += xp1[2 * d] * we + xp1[2 * d + 1] * wo;
-                        if (M > 2) q2 += xp2[2 * d] * we + xp2[2 * d + 1] * wo;
-                        if (M > 3) q3 += xp3[2 * d] * we + xp3[2 * d + 1] * wo;
-                        if (M > 4) q4 += xp4[2 * d] * we + xp4[2 * d + 1] * wo;
-                        if (M > 5) q5 += xp5[2 * d] * we + xp5[2 * d + 1] * wo;
+                        float e0 = xp0[2 * d], o0 = xp0[2 * d + 1];
+                        q0 += e0 * we + o0 * wo;
+                        if (M > 1) { float e1 = xp1[2 * d], o1 = xp1[2 * d + 1]; q1 += e1 * we + o1 * wo; }
+                        if (M > 2) { float e2 = xp2[2 * d], o2 = xp2[2 * d + 1]; q2 += e2 * we + o2 * wo; }
+                        if (M > 3) { float e3 = xp3[2 * d], o3 = xp3[2 * d + 1]; q3 += e3 * we + o3 * wo; }
+                        if (M > 4) { float e4 = xp4[2 * d], o4 = xp4[2 * d + 1]; q4 += e4 * we + o4 * wo; }
+                        if (M > 5) { float e5 = xp5[2 * d], o5 = xp5[2 * d + 1]; q5 += e5 * we + o5 * wo; }
                     }
                     acc0 += q0 * sc_cur + xs0 * szp_cur;
                     if (M > 1) acc1 += q1 * sc_cur + xs1 * szp_cur;
@@ -634,12 +635,13 @@ void launch_qwen_w4a16_decode_nosplit_batch_b60(
                         simd<uint8_t, 16> packed = raw.select<16, 1>(d * 16);
                         simd<float, 16> we = simd<float, 16>(packed & 0x0F);
                         simd<float, 16> wo = simd<float, 16>(packed >> 4);
-                        q0 += x0[2 * d] * we + x0[2 * d + 1] * wo;
-                        if (M > 1) q1 += x1[2 * d] * we + x1[2 * d + 1] * wo;
-                        if (M > 2) q2 += x2[2 * d] * we + x2[2 * d + 1] * wo;
-                        if (M > 3) q3 += x3[2 * d] * we + x3[2 * d + 1] * wo;
-                        if (M > 4) q4 += x4[2 * d] * we + x4[2 * d + 1] * wo;
-                        if (M > 5) q5 += x5[2 * d] * we + x5[2 * d + 1] * wo;
+                        float e0 = x0[2 * d], o0 = x0[2 * d + 1];
+                        q0 += e0 * we + o0 * wo;
+                        if (M > 1) { float e1 = x1[2 * d], o1 = x1[2 * d + 1]; q1 += e1 * we + o1 * wo; }
+                        if (M > 2) { float e2 = x2[2 * d], o2 = x2[2 * d + 1]; q2 += e2 * we + o2 * wo; }
+                        if (M > 3) { float e3 = x3[2 * d], o3 = x3[2 * d + 1]; q3 += e3 * we + o3 * wo; }
+                        if (M > 4) { float e4 = x4[2 * d], o4 = x4[2 * d + 1]; q4 += e4 * we + o4 * wo; }
+                        if (M > 5) { float e5 = x5[2 * d], o5 = x5[2 * d + 1]; q5 += e5 * we + o5 * wo; }
                     }
                 }
                 acc0 += q0 * sc + xs0 * szp;
@@ -739,12 +741,13 @@ void launch_qwen_w4a16_decode_nosplit_batch_argmax_b60(
                         simd<uint8_t, 16> packed = raw_cur.select<16, 1>(d * 16);
                         simd<float, 16> we = simd<float, 16>(packed & 0x0F);
                         simd<float, 16> wo = simd<float, 16>(packed >> 4);
-                        q0 += xp0[2 * d] * we + xp0[2 * d + 1] * wo;
-                        if (M > 1) q1 += xp1[2 * d] * we + xp1[2 * d + 1] * wo;
-                        if (M > 2) q2 += xp2[2 * d] * we + xp2[2 * d + 1] * wo;
-                        if (M > 3) q3 += xp3[2 * d] * we + xp3[2 * d + 1] * wo;
-                        if (M > 4) q4 += xp4[2 * d] * we + xp4[2 * d + 1] * wo;
-                        if (M > 5) q5 += xp5[2 * d] * we + xp5[2 * d + 1] * wo;
+                        float e0 = xp0[2 * d], o0 = xp0[2 * d + 1];
+                        q0 += e0 * we + o0 * wo;
+                        if (M > 1) { float e1 = xp1[2 * d], o1 = xp1[2 * d + 1]; q1 += e1 * we + o1 * wo; }
+                        if (M > 2) { float e2 = xp2[2 * d], o2 = xp2[2 * d + 1]; q2 += e2 * we + o2 * wo; }
+                        if (M > 3) { float e3 = xp3[2 * d], o3 = xp3[2 * d + 1]; q3 += e3 * we + o3 * wo; }
+                        if (M > 4) { float e4 = xp4[2 * d], o4 = xp4[2 * d + 1]; q4 += e4 * we + o4 * wo; }
+                        if (M > 5) { float e5 = xp5[2 * d], o5 = xp5[2 * d + 1]; q5 += e5 * we + o5 * wo; }
                     }
                     acc0 += q0 * sc_cur + xs0 * szp_cur;
                     if (M > 1) acc1 += q1 * sc_cur + xs1 * szp_cur;
@@ -779,12 +782,13 @@ void launch_qwen_w4a16_decode_nosplit_batch_argmax_b60(
                             simd<uint8_t, 16> packed = raw.select<16, 1>(d * 16);
                             simd<float, 16> we = simd<float, 16>(packed & 0x0F);
                             simd<float, 16> wo = simd<float, 16>(packed >> 4);
-                            q0 += x0[2 * d] * we + x0[2 * d + 1] * wo;
-                            if (M > 1) q1 += x1[2 * d] * we + x1[2 * d + 1] * wo;
-                            if (M > 2) q2 += x2[2 * d] * we + x2[2 * d + 1] * wo;
-                            if (M > 3) q3 += x3[2 * d] * we + x3[2 * d + 1] * wo;
-                            if (M > 4) q4 += x4[2 * d] * we + x4[2 * d + 1] * wo;
-                            if (M > 5) q5 += x5[2 * d] * we + x5[2 * d + 1] * wo;
+                            float e0 = x0[2 * d], o0 = x0[2 * d + 1];
+                            q0 += e0 * we + o0 * wo;
+                            if (M > 1) { float e1 = x1[2 * d], o1 = x1[2 * d + 1]; q1 += e1 * we + o1 * wo; }
+                            if (M > 2) { float e2 = x2[2 * d], o2 = x2[2 * d + 1]; q2 += e2 * we + o2 * wo; }
+                            if (M > 3) { float e3 = x3[2 * d], o3 = x3[2 * d + 1]; q3 += e3 * we + o3 * wo; }
+                            if (M > 4) { float e4 = x4[2 * d], o4 = x4[2 * d + 1]; q4 += e4 * we + o4 * wo; }
+                            if (M > 5) { float e5 = x5[2 * d], o5 = x5[2 * d + 1]; q5 += e5 * we + o5 * wo; }
                         }
                     }
                     acc0 += q0 * sc + xs0 * szp;
