@@ -802,7 +802,11 @@ void moe_grouped_batched_forward(
     int top_k,
     int H,
     int N_ff,
-    bool add_residual) {
+    bool add_residual,
+    half_t* hc_R_inout,
+    const half_t* hc_inject,
+    int hc_count,
+    int hc_inj_stride) {
 
     const int total_pairs = M * top_k;
     const int w_stride = table.shared_gated ? (top_k + 1) : top_k;
@@ -957,8 +961,19 @@ void moe_grouped_batched_forward(
                 float rw = table.shared_gated ? topk_weights[m * w_stride + top_k] : 1.0f;
                 acc += rw * pair_out[static_cast<size_t>(total_pairs + m) * H + h].to_float();
             }
-            float base = add_residual ? res_m[h].to_float() : 0.0f;
-            res_m[h] = half_t::from_float(base + acc);
+            if (hc_R_inout != nullptr && hc_inject != nullptr && hc_count > 0) {
+                const float inv_hc = 1.0f / static_cast<float>(hc_count);
+                const int eff_inj = (hc_inj_stride > 0) ? hc_inj_stride : hc_count;
+                for (int s = 0; s < hc_count; ++s) {
+                    float inj = hc_inject[static_cast<size_t>(m) * eff_inj + s].to_float();
+                    float g   = 2.0f / (1.0f + std::exp(-inj * inv_hc));
+                    half_t& r = hc_R_inout[(static_cast<size_t>(m) * hc_count + s) * H + h];
+                    r = half_t::from_float(r.to_float() + acc * g);
+                }
+            } else {
+                float base = add_residual ? res_m[h].to_float() : 0.0f;
+                res_m[h] = half_t::from_float(base + acc);
+            }
         }
     }
 }
@@ -1299,6 +1314,18 @@ void qwen4_hc_mix(
             mixed_out[static_cast<size_t>(m) * H + d] = half_t::from_float(sum * inv_hc);
         }
     }
+}
+
+void linear_hc_write_forward(
+    ExecContext& ctx,
+    const half_t* A,
+    const PackedWeightMatrix& W,
+    half_t* tmp_out,
+    half_t* R_inout,
+    const half_t* inject,
+    int M, int H, int hc, int inj_stride) {
+    linear_forward(ctx, A, W, nullptr, tmp_out, M);
+    qwen4_hc_write(ctx, R_inout, tmp_out, inject, M, H, hc, inj_stride);
 }
 
 void qwen4_mtp_eh_concat(

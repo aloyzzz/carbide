@@ -193,7 +193,21 @@ void moe_grouped_batched_forward(
     int top_k,
     int H,
     int N_ff,
-    bool add_residual = true);
+    bool add_residual = true,
+    half_t* hc_R_inout = nullptr,
+    const half_t* hc_inject = nullptr,
+    int hc_count = 0,
+    int hc_inj_stride = 0);
+
+// Fused linear + Qwen4 HC write epilogue (eliminates standalone hc_write + [M, H] round-trip on Q8_0 o_proj)
+void linear_hc_write_forward(
+    ExecContext& ctx,
+    const half_t* A,
+    const PackedWeightMatrix& W,
+    half_t* tmp_out,
+    half_t* R_inout,
+    const half_t* inject,
+    int M, int H, int hc, int inj_stride);
 
 // 8. Qwen4 Fused 4-Branch Hyper-Connection (GR) + Zero-Centered RMSNorm
 void qwen4_fused_hyperconn_rmsnorm(
@@ -534,7 +548,9 @@ void launch_qwen_q8_0_gemm_b60(
     sycl::queue& q,
     const sycl::half* A, const int8_t* W_i8,
     const sycl::half* Scales, const sycl::half* Bias, const sycl::half* Residual,
-    sycl::half* C_out, int M, int N, int K);
+    sycl::half* C_out, int M, int N, int K,
+    sycl::half* Hc_R_inout = nullptr, const sycl::half* Hc_inject = nullptr,
+    int hc_count = 0, int hc_inj_stride = 0);
 
 // --- 256-GRF Expert-Grouped Batched MoE (M > 1) ---
 void launch_moe_bucket_tokens_b60(
@@ -602,7 +618,9 @@ void launch_moe_reduce_pairs_b60(
     const sycl::half* pair_out,
     const float* topk_weights,
     sycl::half* x_res_inout,
-    int32_t M, int32_t top_k, bool include_shared, bool shared_gated, int32_t hidden_size, bool add_residual);
+    int32_t M, int32_t top_k, bool include_shared, bool shared_gated, int32_t hidden_size, bool add_residual,
+    sycl::half* hc_R_inout = nullptr, const sycl::half* hc_inject = nullptr,
+    int32_t hc_count = 0, int32_t hc_inj_stride = 0);
 
 // --- 128-GRF Decode Split-K & Grouped MoE Kernels ---
 template <int SPLIT_K, int GROUP_SIZE>

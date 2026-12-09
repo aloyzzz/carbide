@@ -164,6 +164,28 @@ half_t* make_ones_vec(StaticArena& arena, int n, float val = 1.0f) {
 
 QwenEngine::~QwenEngine() {
     stop_ple_worker();
+#ifdef CARBIDE_USE_SYCL
+    if (pinned_ple_emb_ && ctx_.queue) {
+        sycl::free(pinned_ple_emb_, *ctx_.queue);
+        pinned_ple_emb_ = nullptr;
+        pinned_ple_cap_ = 0;
+    }
+#endif
+}
+
+half_t* QwenEngine::ple_host_ptr(size_t needed_elems) {
+#ifdef CARBIDE_USE_SYCL
+    if (ctx_.queue) {
+        if (needed_elems > pinned_ple_cap_) {
+            if (pinned_ple_emb_) sycl::free(pinned_ple_emb_, *ctx_.queue);
+            pinned_ple_emb_ = sycl::malloc_host<half_t>(needed_elems, *ctx_.queue);
+            pinned_ple_cap_ = pinned_ple_emb_ ? needed_elems : 0;
+        }
+        if (pinned_ple_emb_) return pinned_ple_emb_;
+    }
+#endif
+    if (host_ple_emb_.size() < needed_elems) host_ple_emb_.resize(needed_elems);
+    return host_ple_emb_.data();
 }
 
 void QwenEngine::start_ple_worker() {
@@ -1782,12 +1804,10 @@ void QwenEngine::start_ple_prefetch_slot(int slot, int32_t tok, int32_t prev0, i
     if (!ple_table_data_ || !buf_ple_emb_ || slot < 0 || slot >= MAX_VERIFY_SPEC) return;
     const auto& cfg = weights_.config;
     const int H = cfg.hidden_size;
-    if (host_ple_emb_.size() < static_cast<size_t>(MAX_VERIFY_SPEC) * H) {
-        host_ple_emb_.resize(static_cast<size_t>(MAX_VERIFY_SPEC) * H);
-    }
+    half_t* ple_base = ple_host_ptr(static_cast<size_t>(MAX_VERIFY_SPEC) * H);
     if (!ple_pool_started_) start_ple_worker();
     ple_prefetch_toks_[slot] = tok;
-    half_t* dst = host_ple_emb_.data() + static_cast<size_t>(slot) * H;
+    half_t* dst = ple_base + static_cast<size_t>(slot) * H;
     {
         std::unique_lock<std::mutex> lk(ple_mu_);
         ple_cv_done_.wait(lk, [this]() { return ple_jobs_queued_ < PLE_QUEUE_CAP; });
@@ -1813,7 +1833,7 @@ void QwenEngine::prepare_ple_embeddings(const int32_t* tokens, int M) {
         return;
     }
 
-    if (host_ple_emb_.size() < static_cast<size_t>(M) * H) host_ple_emb_.resize(static_cast<size_t>(M) * H);
+    half_t* ple_base = ple_host_ptr(static_cast<size_t>(std::max(M, MAX_VERIFY_SPEC)) * H);
 
     // Check if async PLE prefetch slots from MTP drafting match tokens[0..M-1]
     bool prefetch_hit = (ple_prefetch_count_ == M && M <= MAX_VERIFY_SPEC);
@@ -1829,15 +1849,15 @@ void QwenEngine::prepare_ple_embeddings(const int32_t* tokens, int M) {
             ple_prev_tokens_[1] = tokens[m];
         }
         ple_prefetch_count_ = 0;
-        scratch_arena_.copy_from_host_async(buf_ple_emb_, host_ple_emb_.data(), static_cast<size_t>(M) * H * sizeof(half_t));
+        scratch_arena_.copy_from_host_async(buf_ple_emb_, ple_base, static_cast<size_t>(M) * H * sizeof(half_t));
         return;
     }
-    // Drain any unused prefetch jobs before overwriting host_ple_emb_
+    // Drain any unused prefetch jobs before overwriting ple_base
     drain_ple_worker();
     ple_prefetch_count_ = 0;
 
     if (M == 1) {
-        compute_ple_row_into(tokens[0], ple_prev_tokens_[0], ple_prev_tokens_[1], host_ple_emb_.data());
+        compute_ple_row_into(tokens[0], ple_prev_tokens_[0], ple_prev_tokens_[1], ple_base);
         ple_prev_tokens_[0] = ple_prev_tokens_[1];
         ple_prev_tokens_[1] = tokens[0];
     } else {
@@ -1845,7 +1865,7 @@ void QwenEngine::prepare_ple_embeddings(const int32_t* tokens, int M) {
         std::vector<PLEJob> batch_jobs(static_cast<size_t>(M));
         for (int m = 0; m < M; ++m) {
             batch_jobs[m] = PLEJob{tokens[m], ple_prev_tokens_[0], ple_prev_tokens_[1],
-                                   host_ple_emb_.data() + static_cast<size_t>(m) * H};
+                                   ple_base + static_cast<size_t>(m) * H};
             ple_prev_tokens_[0] = ple_prev_tokens_[1];
             ple_prev_tokens_[1] = tokens[m];
         }
@@ -1893,7 +1913,7 @@ void QwenEngine::prepare_ple_embeddings(const int32_t* tokens, int M) {
         ple_cv_in_.notify_all();
         drain_ple_worker();
     }
-    scratch_arena_.copy_from_host_async(buf_ple_emb_, host_ple_emb_.data(), static_cast<size_t>(M) * H * sizeof(half_t));
+    scratch_arena_.copy_from_host_async(buf_ple_emb_, ple_base, static_cast<size_t>(M) * H * sizeof(half_t));
 }
 
 namespace {
@@ -2110,14 +2130,13 @@ void QwenEngine::run_layer_weights(
         }
     }
 
-    // 5. O_proj + Residual Add (or Qwen4 Hyper-Connection Write)
+    // 5. O_proj + Residual Add (or Fused Qwen4 Hyper-Connection Write)
     {
         ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::O_PROJ_HC_WRITE);
         if (lw.has_hc) {
-            kernels::linear_forward(ctx_, buf_attn_out_, lw.w_o, nullptr, buf_x_, M);
             const half_t* inj_ptr = lw.hc_attn_inject.data ? buf_hc_inj_ : (buf_hc_lo_ + cfg.hc_lowrank);
             const int inj_stride  = lw.hc_attn_inject.data ? lw.hc_attn_inject.N : lw.hc_attn_down.N;
-            kernels::qwen4_hc_write(ctx_, buf_hc_R_, buf_x_, inj_ptr, M, H, cfg.hc_count, inj_stride);
+            kernels::linear_hc_write_forward(ctx_, buf_attn_out_, lw.w_o, buf_x_, buf_hc_R_, inj_ptr, M, H, cfg.hc_count, inj_stride);
         } else {
             kernels::linear_forward(ctx_, buf_attn_out_, lw.w_o, buf_x_, buf_x_, M);
         }
@@ -2146,6 +2165,7 @@ void QwenEngine::run_layer_weights(
     }
 
     // 7. FFN / MoE Block
+    bool fused_ffn_hc_write = false;
     if (cfg.num_experts > 0 && !lw.experts_gate_up.empty()) {
         {
             ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::MOE_ROUTER);
@@ -2155,6 +2175,7 @@ void QwenEngine::run_layer_weights(
                 lw.moe_table.shared_gated ? lw.shared_gate_inp : nullptr, H);
         }
 
+        const bool extra_shared = (cfg.has_shared_expert && !lw.moe_table.shared_bundled && lw.shared_gate_up.data != nullptr);
         {
             ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::MOE_EXPERTS);
             if (M == 1) {
@@ -2167,18 +2188,26 @@ void QwenEngine::run_layer_weights(
                     H, cfg.moe_intermediate_size,
                     !lw.has_hc);
             } else {
-                // Expert-Grouped Batched MoE (SLM bucket sort + 256-GRF XMX DPAS SwiGLU/Down + reduce)
+                const bool fuse_hc = (lw.has_hc && !extra_shared);
+                const half_t* inj_ptr = lw.hc_ffn_inject.data ? buf_hc_inj_ : (buf_hc_lo_ + cfg.hc_lowrank);
+                const int inj_stride  = lw.hc_ffn_inject.data ? lw.hc_ffn_inject.N : lw.hc_ffn_down.N;
+                // Expert-Grouped Batched MoE (SLM bucket sort + XMX DPAS SwiGLU/Down + fused HC reduce!)
                 kernels::moe_grouped_batched_forward(
                     ctx_, buf_x_norm_, lw.moe_table,
                     buf_topk_id_, buf_topk_w_,
                     moe_batched_scratch_, buf_x_,
                     M, cfg.num_experts, cfg.num_experts_per_tok,
                     H, cfg.moe_intermediate_size,
-                    !lw.has_hc);
+                    !lw.has_hc,
+                    fuse_hc ? buf_hc_R_ : nullptr,
+                    fuse_hc ? inj_ptr   : nullptr,
+                    fuse_hc ? cfg.hc_count : 0,
+                    fuse_hc ? inj_stride   : 0);
+                fused_ffn_hc_write = fuse_hc;
             }
         }
 
-        if (cfg.has_shared_expert && !lw.moe_table.shared_bundled && lw.shared_gate_up.data != nullptr) {
+        if (extra_shared) {
             ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::MOE_SHARED_EXTRA);
             kernels::fused_swiglu_forward(ctx_, buf_x_norm_, lw.shared_gate_up, buf_mlp_mid_, M);
             if (lw.shared_gate_inp != nullptr) {
@@ -2194,7 +2223,7 @@ void QwenEngine::run_layer_weights(
         kernels::linear_forward(ctx_, buf_mlp_mid_, lw.w_down, lw.has_hc ? nullptr : buf_x_, buf_x_, M);
     }
 
-    if (lw.has_hc) {
+    if (lw.has_hc && !fused_ffn_hc_write) {
         ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::HC_POST_FFN_WRITE);
         const half_t* inj_ptr = lw.hc_ffn_inject.data ? buf_hc_inj_ : (buf_hc_lo_ + cfg.hc_lowrank);
         const int inj_stride  = lw.hc_ffn_inject.data ? lw.hc_ffn_inject.N : lw.hc_ffn_down.N;

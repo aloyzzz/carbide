@@ -1171,7 +1171,11 @@ void moe_grouped_batched_forward(
     int top_k,
     int H,
     int N_ff,
-    bool add_residual) {
+    bool add_residual,
+    half_t* hc_R_inout,
+    const half_t* hc_inject,
+    int hc_count,
+    int hc_inj_stride) {
 
     if (M <= 1 || num_experts > 1024 || !scratch.expert_counts || !scratch.inter_buf || !scratch.pair_out) {
         const int w_stride = table.shared_gated ? (top_k + 1) : top_k;
@@ -1299,10 +1303,41 @@ void moe_grouped_batched_forward(
         }
     }
 
-    // 4. Deterministic coalesced weighted K-way reduction + optional residual add
+    // 4. Deterministic coalesced weighted K-way reduction + optional residual add or fused HC write
     launch_moe_reduce_pairs_b60(
         q, Pair_h, topk_weights, Res_h,
-        M, top_k, table.shared_bundled, table.shared_gated, H, add_residual);
+        M, top_k, table.shared_bundled, table.shared_gated, H, add_residual,
+        reinterpret_cast<sycl::half*>(hc_R_inout),
+        reinterpret_cast<const sycl::half*>(hc_inject),
+        hc_count, hc_inj_stride);
+}
+
+void linear_hc_write_forward(
+    ExecContext& ctx,
+    const half_t* A,
+    const PackedWeightMatrix& W,
+    half_t* tmp_out,
+    half_t* R_inout,
+    const half_t* inject,
+    int M, int H, int hc, int inj_stride) {
+    if (M >= 2 && M <= 8 && W.format == QuantFormat::Q8_0_B60_VNNI2 &&
+        W.N == H && W.K >= 256 && (W.N % 16 == 0) && (W.K % 32 == 0)) {
+        launch_qwen_q8_0_gemm_b60(
+            *ctx.queue,
+            reinterpret_cast<const sycl::half*>(A),
+            reinterpret_cast<const int8_t*>(W.data),
+            reinterpret_cast<const sycl::half*>(W.scales),
+            reinterpret_cast<const sycl::half*>(W.bias),
+            nullptr,
+            reinterpret_cast<sycl::half*>(tmp_out),
+            M, W.N, W.K,
+            reinterpret_cast<sycl::half*>(R_inout),
+            reinterpret_cast<const sycl::half*>(inject),
+            hc, inj_stride);
+        return;
+    }
+    linear_forward(ctx, A, W, nullptr, tmp_out, M);
+    qwen4_hc_write(ctx, R_inout, tmp_out, inject, M, H, hc, inj_stride);
 }
 
 // ============================================================================

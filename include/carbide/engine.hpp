@@ -147,6 +147,7 @@ private:
     void build_moe_device_table(TransformerLayerWeights& lw, const QwenModelConfig& cfg);
     void init_scratch_and_kv();
     void prepare_ple_embeddings(const int32_t* tokens, int M);
+    half_t* ple_host_ptr(size_t needed_elems);
     void compute_ple_row_into(int32_t tok, int32_t prev0, int32_t prev1, half_t* dst_m);
     void start_ple_prefetch_slot(int slot, int32_t tok, int32_t prev0, int32_t prev1);
     void run_layer_weights(
@@ -262,6 +263,8 @@ private:
     // Pre-allocated host buffers (zero per-token heap allocations)
     std::vector<half_t>  host_embd_buf_;
     std::vector<half_t>  host_ple_emb_;
+    half_t*              pinned_ple_emb_ = nullptr; // sycl::malloc_host pinned staging for zero-stall async PLE DMA
+    size_t               pinned_ple_cap_ = 0;
     std::vector<float>   host_ple_row_;
     // Direct-mapped host RAM cache for hot PLE n-gram rows (32K slots x 128 fp16 = ~8 MiB)
     struct PLECacheEntry {

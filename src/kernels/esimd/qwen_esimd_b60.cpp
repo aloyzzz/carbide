@@ -1046,7 +1046,10 @@ void launch_qwen_q8_0_gemm_b60(
     const sycl::half* Bias,
     const sycl::half* Residual,
     sycl::half*       C_out,
-    int M, int N, int K) {
+    int M, int N, int K,
+    sycl::half*       Hc_R_inout,
+    const sycl::half* Hc_inject,
+    int hc_count, int hc_inj_stride) {
 
     constexpr int N_TILE = 32;
     constexpr int M_TILE = 16;
@@ -1146,10 +1149,22 @@ void launch_qwen_q8_0_gemm_b60(
                             for (int s = 1; s < SK; ++s) {
                                 v += slm_block_load<float, 16>(static_cast<uint32_t>((s * RC + r) * 16) * sizeof(float));
                             }
-                            if (Residual != nullptr) {
-                                v += simd<float, 16>(load_cached<sycl::half, 16, 32>(Residual + static_cast<size_t>(r) * N + n_tile * 16));
+                            if (Hc_R_inout != nullptr && Hc_inject != nullptr && hc_count > 0) {
+                                const float inv_hc = 1.0f / static_cast<float>(hc_count);
+                                const int eff_inj = (hc_inj_stride > 0) ? hc_inj_stride : hc_count;
+                                for (int c = 0; c < hc_count; ++c) {
+                                    float inj = static_cast<float>(Hc_inject[static_cast<size_t>(r) * eff_inj + c]);
+                                    float g = 2.0f / (1.0f + sycl::exp(-inj * inv_hc));
+                                    sycl::half* r_ptr = Hc_R_inout + (static_cast<size_t>(r) * hc_count + c) * N + n_tile * 16;
+                                    simd<float, 16> rv = load_cached<sycl::half, 16, 32>(r_ptr);
+                                    block_store<sycl::half, 16>(r_ptr, simd<sycl::half, 16>(rv + v * g));
+                                }
+                            } else {
+                                if (Residual != nullptr) {
+                                    v += simd<float, 16>(load_cached<sycl::half, 16, 32>(Residual + static_cast<size_t>(r) * N + n_tile * 16));
+                                }
+                                block_store<sycl::half, 16>(C_out + static_cast<size_t>(r) * N + n_tile * 16, simd<sycl::half, 16>(v));
                             }
-                            block_store<sycl::half, 16>(C_out + static_cast<size_t>(r) * N + n_tile * 16, simd<sycl::half, 16>(v));
                         }
                     }
                 }
@@ -2290,7 +2305,8 @@ void launch_moe_reduce_pairs_b60(
     const sycl::half* pair_out,
     const float* topk_weights,
     sycl::half* x_res_inout,
-    int32_t M, int32_t top_k, bool include_shared, bool shared_gated, int32_t hidden_size, bool add_residual) {
+    int32_t M, int32_t top_k, bool include_shared, bool shared_gated, int32_t hidden_size, bool add_residual,
+    sycl::half* hc_R_inout, const sycl::half* hc_inject, int32_t hc_count, int32_t hc_inj_stride) {
 
     const int chunks = hidden_size / 32;
     const int total_pairs = M * top_k;
@@ -2316,13 +2332,25 @@ void launch_moe_reduce_pairs_b60(
                 acc += simd<float, 32>(block_load<sycl::half, 32>(
                     pair_out + static_cast<size_t>(total_pairs + m) * hidden_size + h_off)) * rw;
             }
-            if (add_residual) {
-                acc += simd<float, 32>(block_load<sycl::half, 32>(
-                    x_res_inout + static_cast<size_t>(m) * hidden_size + h_off));
+            if (hc_R_inout != nullptr && hc_inject != nullptr && hc_count > 0) {
+                const float inv_hc = 1.0f / static_cast<float>(hc_count);
+                const int eff_inj = (hc_inj_stride > 0) ? hc_inj_stride : hc_count;
+                for (int s = 0; s < hc_count; ++s) {
+                    float inj = static_cast<float>(hc_inject[static_cast<size_t>(m) * eff_inj + s]);
+                    float g   = 2.0f / (1.0f + sycl::exp(-inj * inv_hc));
+                    sycl::half* r_ptr = hc_R_inout + (static_cast<size_t>(m) * hc_count + s) * hidden_size + h_off;
+                    simd<float, 32> rv = block_load<sycl::half, 32>(r_ptr);
+                    block_store<sycl::half, 32>(r_ptr, simd<sycl::half, 32>(rv + acc * g));
+                }
+            } else {
+                if (add_residual) {
+                    acc += simd<float, 32>(block_load<sycl::half, 32>(
+                        x_res_inout + static_cast<size_t>(m) * hidden_size + h_off));
+                }
+                block_store<sycl::half, 32>(
+                    x_res_inout + static_cast<size_t>(m) * hidden_size + h_off,
+                    simd<sycl::half, 32>(acc));
             }
-            block_store<sycl::half, 32>(
-                x_res_inout + static_cast<size_t>(m) * hidden_size + h_off,
-                simd<sycl::half, 32>(acc));
         });
 }
 
@@ -2365,57 +2393,107 @@ void launch_qwen4_hc_down_rmsnorm_q8_b60(
             if (g_beg < g_end) {
                 const size_t n_w_base = static_cast<size_t>(n_tile) * k_tiles;
                 const size_t n_s_base = static_cast<size_t>(n_tile) * g_tiles;
-                simd<sycl::half, 16> sc_cur = load_stream<sycl::half, 16, 32>(Scales + (n_s_base + g_beg) * 16);
-                simd<int8_t, 256>    w0_cur = load_stream<int8_t, 256, 64>(W_i8 + (n_w_base + g_beg * 2) * 256);
+                if (g_end - g_beg == 8) {
+                    // Coalesced 256B burst load for all 8 Q8_0 scales in this SK slice (8x fewer scale loads!)
+                    simd<sycl::half, 128> sc_all = load_stream<sycl::half, 128, 64>(Scales + (n_s_base + g_beg) * 16);
+                    simd<int8_t, 256> w0_cur = load_stream<int8_t, 256, 64>(W_i8 + (n_w_base + g_beg * 2) * 256);
+                    #pragma unroll
+                    for (int sub_g = 0; sub_g < 8; ++sub_g) {
+                        const int g = g_beg + sub_g;
+                        simd<sycl::half, 16> sc_cur = sc_all.select<16, 1>(sub_g * 16);
+                        simd<int8_t, 256> w1_cur = load_stream<int8_t, 256, 64>(W_i8 + (n_w_base + g * 2 + 1) * 256);
+                        const int k_base = g * 32;
+                        const int c      = k_base / H;
 
-                for (int g = g_beg; g < g_end; ++g) {
-                    simd<int8_t, 256> w1_cur = load_stream<int8_t, 256, 64>(W_i8 + (n_w_base + g * 2 + 1) * 256);
-                    const int k_base = g * 32;
-                    const int c      = k_base / H;
-
-                    // sub == 0 (while w1_cur is in flight)
-                    {
-                        const int k_off = k_base;
-                        simd<float, 16> wv = load_cached<sycl::half, 16, 32>(w_norm + k_off);
-                        simd<sycl::half, RC * 16> a0(0);
-                        #pragma unroll
-                        for (int r = 0; r < RC; ++r) {
-                            if (r < M) {
-                                simd<float, 16> rv = load_cached<sycl::half, 16, 32>(R_in + static_cast<size_t>(r) * K + k_off);
-                                float sc_r = rrms[r * hc + c];
-                                a0.template select<16, 1>(r * 16) = simd<sycl::half, 16>(rv * sc_r * wv);
+                        {
+                            const int k_off = k_base;
+                            simd<float, 16> wv = load_cached<sycl::half, 16, 32>(w_norm + k_off);
+                            simd<sycl::half, RC * 16> a0(0);
+                            #pragma unroll
+                            for (int r = 0; r < RC; ++r) {
+                                if (r < M) {
+                                    simd<float, 16> rv = load_cached<sycl::half, 16, 32>(R_in + static_cast<size_t>(r) * K + k_off);
+                                    float sc_r = rrms[r * hc + c];
+                                    a0.template select<16, 1>(r * 16) = simd<sycl::half, 16>(rv * sc_r * wv);
+                                }
                             }
+                            auto b0 = unpack_q8_0_to_vnni2(w0_cur, sc_cur);
+                            acc = xmx::dpas<8, RC, float>(acc, b0, a0);
                         }
-                        auto b0 = unpack_q8_0_to_vnni2(w0_cur, sc_cur);
-                        acc = xmx::dpas<8, RC, float>(acc, b0, a0);
-                    }
 
-                    simd<sycl::half, 16> sc_next;
-                    simd<int8_t, 256>    w0_next;
-                    if (g + 1 < g_end) {
-                        sc_next = load_stream<sycl::half, 16, 32>(Scales + (n_s_base + g + 1) * 16);
-                        w0_next = load_stream<int8_t, 256, 64>(W_i8 + (n_w_base + (g + 1) * 2) * 256);
-                    }
+                        simd<int8_t, 256> w0_next;
+                        if (sub_g + 1 < 8) {
+                            w0_next = load_stream<int8_t, 256, 64>(W_i8 + (n_w_base + (g + 1) * 2) * 256);
+                        }
 
-                    // sub == 1 (while next group is in flight)
-                    {
-                        const int k_off = k_base + 16;
-                        simd<float, 16> wv = load_cached<sycl::half, 16, 32>(w_norm + k_off);
-                        simd<sycl::half, RC * 16> a1(0);
-                        #pragma unroll
-                        for (int r = 0; r < RC; ++r) {
-                            if (r < M) {
-                                simd<float, 16> rv = load_cached<sycl::half, 16, 32>(R_in + static_cast<size_t>(r) * K + k_off);
-                                float sc_r = rrms[r * hc + c];
-                                a1.template select<16, 1>(r * 16) = simd<sycl::half, 16>(rv * sc_r * wv);
+                        {
+                            const int k_off = k_base + 16;
+                            simd<float, 16> wv = load_cached<sycl::half, 16, 32>(w_norm + k_off);
+                            simd<sycl::half, RC * 16> a1(0);
+                            #pragma unroll
+                            for (int r = 0; r < RC; ++r) {
+                                if (r < M) {
+                                    simd<float, 16> rv = load_cached<sycl::half, 16, 32>(R_in + static_cast<size_t>(r) * K + k_off);
+                                    float sc_r = rrms[r * hc + c];
+                                    a1.template select<16, 1>(r * 16) = simd<sycl::half, 16>(rv * sc_r * wv);
+                                }
                             }
+                            auto b1 = unpack_q8_0_to_vnni2(w1_cur, sc_cur);
+                            acc = xmx::dpas<8, RC, float>(acc, b1, a1);
                         }
-                        auto b1 = unpack_q8_0_to_vnni2(w1_cur, sc_cur);
-                        acc = xmx::dpas<8, RC, float>(acc, b1, a1);
+                        w0_cur = w0_next;
                     }
+                } else {
+                    simd<sycl::half, 16> sc_cur = load_stream<sycl::half, 16, 32>(Scales + (n_s_base + g_beg) * 16);
+                    simd<int8_t, 256>    w0_cur = load_stream<int8_t, 256, 64>(W_i8 + (n_w_base + g_beg * 2) * 256);
 
-                    sc_cur = sc_next;
-                    w0_cur = w0_next;
+                    for (int g = g_beg; g < g_end; ++g) {
+                        simd<int8_t, 256> w1_cur = load_stream<int8_t, 256, 64>(W_i8 + (n_w_base + g * 2 + 1) * 256);
+                        const int k_base = g * 32;
+                        const int c      = k_base / H;
+
+                        {
+                            const int k_off = k_base;
+                            simd<float, 16> wv = load_cached<sycl::half, 16, 32>(w_norm + k_off);
+                            simd<sycl::half, RC * 16> a0(0);
+                            #pragma unroll
+                            for (int r = 0; r < RC; ++r) {
+                                if (r < M) {
+                                    simd<float, 16> rv = load_cached<sycl::half, 16, 32>(R_in + static_cast<size_t>(r) * K + k_off);
+                                    float sc_r = rrms[r * hc + c];
+                                    a0.template select<16, 1>(r * 16) = simd<sycl::half, 16>(rv * sc_r * wv);
+                                }
+                            }
+                            auto b0 = unpack_q8_0_to_vnni2(w0_cur, sc_cur);
+                            acc = xmx::dpas<8, RC, float>(acc, b0, a0);
+                        }
+
+                        simd<sycl::half, 16> sc_next;
+                        simd<int8_t, 256>    w0_next;
+                        if (g + 1 < g_end) {
+                            sc_next = load_stream<sycl::half, 16, 32>(Scales + (n_s_base + g + 1) * 16);
+                            w0_next = load_stream<int8_t, 256, 64>(W_i8 + (n_w_base + (g + 1) * 2) * 256);
+                        }
+
+                        {
+                            const int k_off = k_base + 16;
+                            simd<float, 16> wv = load_cached<sycl::half, 16, 32>(w_norm + k_off);
+                            simd<sycl::half, RC * 16> a1(0);
+                            #pragma unroll
+                            for (int r = 0; r < RC; ++r) {
+                                if (r < M) {
+                                    simd<float, 16> rv = load_cached<sycl::half, 16, 32>(R_in + static_cast<size_t>(r) * K + k_off);
+                                    float sc_r = rrms[r * hc + c];
+                                    a1.template select<16, 1>(r * 16) = simd<sycl::half, 16>(rv * sc_r * wv);
+                                }
+                            }
+                            auto b1 = unpack_q8_0_to_vnni2(w1_cur, sc_cur);
+                            acc = xmx::dpas<8, RC, float>(acc, b1, a1);
+                        }
+
+                        sc_cur = sc_next;
+                        w0_cur = w0_next;
+                    }
                 }
             }
 
@@ -2490,7 +2568,56 @@ void launch_qwen4_hc_silu_up_mix_rmsnorm_q8_b60(
             const int n_tile = c * h_tiles + ht;
 
             simd<float, RC * 16> gate_acc(0.0f);
-            if (g_tiles > 0) {
+            if (g_tiles == 8) {
+                // Coalesced 256B burst load for all 8 Q8_0 scales (hc_lr=256)
+                const size_t n_w_base = static_cast<size_t>(n_tile) * k_tiles;
+                const size_t n_s_base = static_cast<size_t>(n_tile) * g_tiles;
+                simd<sycl::half, 128> sc_all = load_stream<sycl::half, 128, 64>(W_up_scales + n_s_base * 16);
+                simd<int8_t, 256>     w0_cur = load_stream<int8_t, 256, 64>(W_up_i8 + n_w_base * 256);
+
+                #pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    simd<sycl::half, 16> sc_cur = sc_all.select<16, 1>(g * 16);
+                    simd<int8_t, 256>    w1_cur = load_stream<int8_t, 256, 64>(W_up_i8 + (n_w_base + g * 2 + 1) * 256);
+                    if (g + 2 < 8) {
+                        prefetch_stream<256>(W_up_i8 + (n_w_base + (g + 2) * 2) * 256);
+                    }
+
+                    {
+                        const int k_off = g * 32;
+                        simd<sycl::half, RC * 16> a0(0);
+                        #pragma unroll
+                        for (int r = 0; r < RC; ++r) {
+                            if (r < M) {
+                                simd<float, 16> lr = simd<float, 16>(load_cached<sycl::half, 16, 32>(Lo + static_cast<size_t>(r) * eff_stride + k_off)) * inv_hc;
+                                a0.template select<16, 1>(r * 16) = simd<sycl::half, 16>(lr / (1.0f + exp(-lr)));
+                            }
+                        }
+                        auto b0 = unpack_q8_0_to_vnni2(w0_cur, sc_cur);
+                        gate_acc = xmx::dpas<8, RC, float>(gate_acc, b0, a0);
+                    }
+
+                    simd<int8_t, 256> w0_next;
+                    if (g + 1 < 8) {
+                        w0_next = load_stream<int8_t, 256, 64>(W_up_i8 + (n_w_base + (g + 1) * 2) * 256);
+                    }
+
+                    {
+                        const int k_off = g * 32 + 16;
+                        simd<sycl::half, RC * 16> a1(0);
+                        #pragma unroll
+                        for (int r = 0; r < RC; ++r) {
+                            if (r < M) {
+                                simd<float, 16> lr = simd<float, 16>(load_cached<sycl::half, 16, 32>(Lo + static_cast<size_t>(r) * eff_stride + k_off)) * inv_hc;
+                                a1.template select<16, 1>(r * 16) = simd<sycl::half, 16>(lr / (1.0f + exp(-lr)));
+                            }
+                        }
+                        auto b1 = unpack_q8_0_to_vnni2(w1_cur, sc_cur);
+                        gate_acc = xmx::dpas<8, RC, float>(gate_acc, b1, a1);
+                    }
+                    w0_cur = w0_next;
+                }
+            } else if (g_tiles > 0) {
                 const size_t n_w_base = static_cast<size_t>(n_tile) * k_tiles;
                 const size_t n_s_base = static_cast<size_t>(n_tile) * g_tiles;
                 simd<sycl::half, 16> sc_cur = load_stream<sycl::half, 16, 32>(W_up_scales + n_s_base * 16);
