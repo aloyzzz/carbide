@@ -1392,9 +1392,12 @@ void QwenEngine::init_scratch_and_kv() {
     size_t qwen4_extra_bytes = 0;
     if (any_hc || cfg.arch == QwenArch::QWEN4_HYBRID) {
         const int ple_hist_rows = std::max(1, (cfg.ple_conv_kernel - 1) * cfg.ple_ngram_size);
+        const size_t qsa_blk_cap = static_cast<size_t>(std::max(1, (cfg.max_seq_len + 3) / 4));
+        const size_t qsa_bytes   = qsa_blk_cap * (128 + sizeof(half_t)) + 512 * sizeof(int32_t) + 4096;
         qwen4_extra_bytes =
-            (static_cast<size_t>(chunk) * (3 * hc_dim + hc_lr + std::max(16, cfg.hc_count) + gdn_vd + 2 * gdn_vh + H + H + hc_dim + H)) * sizeof(half_t) +
-            (static_cast<size_t>(MAX_VERIFY_SPEC) * static_cast<size_t>(gdn_ch) + static_cast<size_t>(hc_dim) * (2 * ple_hist_rows + 2 * static_cast<size_t>(chunk))) * sizeof(float) + 65536;
+            (static_cast<size_t>(chunk) * (3 * hc_dim + hc_lr + std::max(16, cfg.hc_count) + gdn_vd + 3 * gdn_vh + H + H + hc_dim + H)) * sizeof(half_t) +
+            (static_cast<size_t>(std::max(chunk, MAX_VERIFY_SPEC)) * static_cast<size_t>(gdn_ch) + static_cast<size_t>(hc_dim) * (2 * ple_hist_rows + 2 * static_cast<size_t>(chunk))) * sizeof(float) +
+            qsa_bytes + 65536;
     }
 
     // Batched MoE sorting & grouped XMX intermediate/pair_out scratch
