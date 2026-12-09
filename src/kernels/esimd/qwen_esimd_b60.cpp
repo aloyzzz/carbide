@@ -1138,7 +1138,30 @@ void launch_qwen_q8_0_gemm_b60(
                 fence<fence_mask::local_barrier>();
                 barrier();
 
-                if (sk == 0) {
+                if (Hc_R_inout != nullptr && Hc_inject != nullptr && hc_count > 0 && hc_count <= SK) {
+                    if (sk < hc_count) {
+                        const int c = sk;
+                        const float inv_hc = 1.0f / static_cast<float>(hc_count);
+                        const int eff_inj = (hc_inj_stride > 0) ? hc_inj_stride : hc_count;
+                        simd<float, 16> bias0(0.0f);
+                        if (Bias != nullptr) bias0 = load_cached<sycl::half, 16, 32>(Bias + n_tile * 16);
+                        #pragma unroll
+                        for (int r = 0; r < RC; ++r) {
+                            if (r < M) {
+                                simd<float, 16> v = bias0;
+                                #pragma unroll
+                                for (int s = 0; s < SK; ++s) {
+                                    v += slm_block_load<float, 16>(static_cast<uint32_t>((s * RC + r) * 16) * sizeof(float));
+                                }
+                                float inj = static_cast<float>(Hc_inject[static_cast<size_t>(r) * eff_inj + c]);
+                                float g = 2.0f / (1.0f + sycl::exp(-inj * inv_hc));
+                                sycl::half* r_ptr = Hc_R_inout + (static_cast<size_t>(r) * hc_count + c) * N + n_tile * 16;
+                                simd<float, 16> rv = load_cached<sycl::half, 16, 32>(r_ptr);
+                                block_store<sycl::half, 16>(r_ptr, simd<sycl::half, 16>(rv + v * g));
+                            }
+                        }
+                    }
+                } else if (sk == 0) {
                     simd<float, 16> bias0(0.0f);
                     if (Bias != nullptr) bias0 = load_cached<sycl::half, 16, 32>(Bias + n_tile * 16);
                     #pragma unroll

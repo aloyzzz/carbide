@@ -2352,12 +2352,6 @@ void launch_qwen_q6k_decode_nosplit_batch_argmax_b60(
                 simd<uint8_t, 128>   hi_cur = load_stream<uint8_t, 128, 64>(W_hi + row_base * 64);
 
                 for (int g = 0; g < g_tiles; ++g) {
-                    if (g + 2 < g_tiles) {
-                        const size_t pf_idx = row_base + static_cast<size_t>(g + 2) * 2;
-                        prefetch_stream<256>(W_lo   + pf_idx * 128);
-                        prefetch_stream<128>(W_hi   + pf_idx * 64);
-                        prefetch_stream<64> (Scales + pf_idx * 16);
-                    }
                     simd<sycl::half, 32> sc_next;
                     simd<uint8_t, 256>   lo_next;
                     simd<uint8_t, 128>   hi_next;
