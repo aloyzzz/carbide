@@ -691,9 +691,9 @@ void gqa_attention_forward(
     const auto* v_scale = reinterpret_cast<const sycl::half*>(kv_cache.v_scale);
 
     // 8-Q-head GQA collaborative KV-sharing fast path (16 Q / 2 KV, D=128 or D=256):
-    // 1 workgroup of 8 threads per (m, h_kv): each thread owns 1 Q head and collaboratively loads
-    // 1/8 of each K/V vector into SLM -> 8x lower KV cache bandwidth!
-    if (M >= 1 && g_ratio == 8 && (D == 128 || D == 256)) {
+    // Active for M >= 16 (prefill, where M * H_kv >= 32 saturates all 20 Xe2-cores);
+    // for M < 16 decode/verify, SPLIT_T=16 below saturates all 160 XVEs with zero inner-loop barriers!
+    if (M >= 16 && g_ratio == 8 && (D == 128 || D == 256)) {
         auto launch_gqa8_shared = [&](auto d_tag) {
             constexpr int D_C = decltype(d_tag)::value;
             constexpr int CHUNK = D_C / 8; // 16 for D=128, 32 for D=256
@@ -797,15 +797,15 @@ void gqa_attention_forward(
     if (M >= 1 && (D == 64 || D == 128 || D == 256)) {
         auto launch_esimd_gqa = [&](auto d_tag) {
             constexpr int D_C = decltype(d_tag)::value;
-            constexpr int SPLIT_T = 8;
+            constexpr int SPLIT_T = 16;
             sycl::nd_range<2> ndr(
                 sycl::range<2>(static_cast<size_t>(M), static_cast<size_t>(H_q) * SPLIT_T),
                 sycl::range<2>(1, SPLIT_T));
             q.parallel_for(ndr, [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
                 constexpr uint32_t SLM_M = 0;
                 constexpr uint32_t SLM_L = SPLIT_T * 4;
-                constexpr uint32_t SLM_O = 64;
-                slm_init<64 + SPLIT_T * D_C * 4>();
+                constexpr uint32_t SLM_O = 128;
+                slm_init<128 + SPLIT_T * D_C * 4>();
 
                 const int m        = item.get_group(0);
                 const int h_q      = item.get_group(1);

@@ -582,8 +582,15 @@ RepackedTensorHost repack_gguf_matrix_to_b60(
         return repack_q4_k_to_b60_vnni2_g32(q4_blocks.data(), N, K, name);
     }
     if (type == GGMLType::IQ4_XS && K % 256 == 0) {
-        // Pack IQ4_XS (0.53 B/w) into compact W4_B60_VNNI2_G128 (0.53125 B/w) — preserves 24 GB B60 Stack A budget
-        return repack_gguf_matrix_to_b60_w4_g128(raw_data, type, N, K, name);
+        // Pack IQ4_XS into compact zero-spill W4_B60_VNNI2_G32 (0.578125 B/w, matches shared_bundled experts!)
+        const int nb = K / 256;
+        std::vector<float> row_f32(K);
+        std::vector<BlockQ4K> q4_blocks(static_cast<size_t>(N) * nb);
+        for (int r = 0; r < N; ++r) {
+            dequantize_row_iq4_xs(reinterpret_cast<const BlockIQ4XS*>(raw_data) + static_cast<size_t>(r) * nb, row_f32.data(), K);
+            quantize_row_q4_k(row_f32.data(), q4_blocks.data() + static_cast<size_t>(r) * nb, K);
+        }
+        return repack_q4_k_to_b60_vnni2_g32(q4_blocks.data(), N, K, name);
     }
     if (type == GGMLType::IQ4_NL && K % 256 == 0) {
         // Re-pack LUT-based IQ4_NL into zero-shuffle W4_B60_VNNI2_G32 (eliminates Xe2 LUT stalls)
@@ -632,11 +639,8 @@ RepackedTensorHost repack_gguf_swiglu_to_b60(
             reinterpret_cast<const BlockQ4K*>(up_raw),
             N_ff, K, name);
     }
-    if (gate_type == GGMLType::IQ4_XS && up_type == GGMLType::IQ4_XS && K % 256 == 0) {
-        return repack_gguf_swiglu_to_b60_w4_g128(gate_raw, gate_type, up_raw, up_type, N_ff, K, name);
-    }
-
-    // Convert arbitrary pair (e.g. IQ4_XS or Q8_0) -> BlockQ4K -> interleaved W4_B60_SWIGLU_VNNI2_G32
+    // Convert arbitrary pair (including IQ4_XS, Q5_K, Q8_0) -> BlockQ4K -> compact zero-spill W4_B60_SWIGLU_VNNI2_G32
+    // so all 40/40 trunk layers keep shared_bundled=true and avoid G128 register spills!
     const int nb = K / 256;
     std::vector<BlockQ4K> bg(static_cast<size_t>(N_ff) * nb);
     std::vector<BlockQ4K> bu(static_cast<size_t>(N_ff) * nb);

@@ -1198,7 +1198,38 @@ bool QwenEngine::init_from_gguf(const std::string& gguf_path, int max_context_ov
                     mtp_src.tensor_data(*t_su), t_su->type,
                     static_cast<int>(t_sg->dims[1]), static_cast<int>(t_sg->dims[0]));
                 mlw.shared_gate_up = rep_sgu.upload_to_arena(weights_.weight_arena);
-                mlw.shared_down    = mtp_upload_matrix(mtp_blk_prefix + "ffn_down_shexp.weight");
+                // Match MTP shared_down format to routed experts_down so shared_bundled=true on MTP layer too!
+                if (mlw.experts_down[0].format == QuantFormat::W4_B60_VNNI2_G32 &&
+                    t_sd->type != GGMLType::Q4_K && static_cast<int>(t_sd->dims[0]) % 256 == 0) {
+                    const int K_sd = static_cast<int>(t_sd->dims[0]);
+                    const int N_sd = static_cast<int>(t_sd->dims[1]);
+                    const int nb_sd = K_sd / 256;
+                    std::vector<float> row_f32(K_sd);
+                    std::vector<BlockQ4K> q4_sd(static_cast<size_t>(N_sd) * nb_sd);
+                    const uint8_t* raw_sd = mtp_src.tensor_data(*t_sd);
+                    const size_t row_bytes = ggml_matrix_slice_bytes(t_sd->type, 1, K_sd);
+                    for (int r = 0; r < N_sd; ++r) {
+                        const uint8_t* rp = raw_sd + static_cast<size_t>(r) * row_bytes;
+                        if (t_sd->type == GGMLType::Q8_0) {
+                            dequantize_row_q8_0(reinterpret_cast<const BlockQ8_0*>(rp), row_f32.data(), K_sd);
+                        } else if (t_sd->type == GGMLType::Q6_K) {
+                            dequantize_row_q6_k(reinterpret_cast<const BlockQ6K*>(rp), row_f32.data(), K_sd);
+                        } else if (t_sd->type == GGMLType::Q5_K) {
+                            dequantize_row_q5_k(reinterpret_cast<const BlockQ5K*>(rp), row_f32.data(), K_sd);
+                        } else if (t_sd->type == GGMLType::IQ4_NL) {
+                            dequantize_row_iq4_nl(reinterpret_cast<const BlockIQ4NL*>(rp), row_f32.data(), K_sd);
+                        } else {
+                            auto hv = load_gguf_vec_as_fp16(rp, t_sd->type, K_sd);
+                            for (int k = 0; k < K_sd; ++k) row_f32[k] = hv[k].to_float();
+                        }
+                        quantize_row_q4_k(row_f32.data(), q4_sd.data() + static_cast<size_t>(r) * nb_sd, K_sd);
+                    }
+                    auto rep_sd = repack_q4_k_to_b60_vnni2_g32(q4_sd.data(), N_sd, K_sd, mtp_blk_prefix + "ffn_down_shexp.weight");
+                    mlw.shared_down = rep_sd.upload_to_arena(weights_.weight_arena);
+                    weights_.total_weight_bytes += mlw.shared_down.total_bytes();
+                } else {
+                    mlw.shared_down = mtp_upload_matrix(mtp_blk_prefix + "ffn_down_shexp.weight");
+                }
                 if (mtp_src.find_tensor(mtp_blk_prefix + "ffn_gate_inp_shexp.weight")) {
                     mlw.shared_gate_inp = mtp_upload_vec_fp16(mtp_blk_prefix + "ffn_gate_inp_shexp.weight", cfg.hidden_size, 0.0f);
                 }
