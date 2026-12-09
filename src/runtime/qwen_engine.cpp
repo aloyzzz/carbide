@@ -246,6 +246,7 @@ void QwenEngine::init_backend_queue() {
         for (auto& pg : verify_pre_ple_graphs_) pg.init_sycl(*ctx_.queue);
         mtp_draft_graph_.init_sycl(*ctx_.queue);
         for (auto& dg : mtp_draft_k_graphs_) dg.init_sycl(*ctx_.queue);
+        dflash2_draft_graph_.init_sycl(*ctx_.queue);
     }
 #endif
 }
@@ -500,15 +501,34 @@ bool QwenEngine::init_from_b60w4(const std::string& b60w4_path, std::string& err
 
 bool QwenEngine::init_from_gguf(const std::string& gguf_path, int max_context_override, std::string& err_out,
                                 const std::string& ple_gguf_path, int mtp_depth_override,
-                                const std::string& mtp_gguf_path, bool strict_vram) {
+                                const std::string& mtp_gguf_path, bool strict_vram,
+                                const std::string& dflash_gguf_path) {
+    if (!mtp_gguf_path.empty() && !dflash_gguf_path.empty()) {
+        err_out = "--mtp-model and --dflash-model are mutually exclusive";
+        return false;
+    }
     init_backend_queue();
 
     GGUFFile gguf;
     if (!gguf.open(gguf_path, err_out)) return false;
 
+    GGUFFile dflash_gguf;
+    bool has_dflash_gguf = false;
+    if (!dflash_gguf_path.empty()) {
+        std::string df_err;
+        if (dflash_gguf.open(dflash_gguf_path, df_err)) {
+            has_dflash_gguf = true;
+            std::cout << "[carbide] Opened DFlash2 draft GGUF: " << dflash_gguf_path
+                      << " (" << dflash_gguf.tensors.size() << " tensors)" << std::endl;
+        } else {
+            err_out = "Could not open --dflash-model: " + df_err;
+            return false;
+        }
+    }
+
     GGUFFile mtp_ext_gguf;
     bool has_ext_mtp_gguf = false;
-    if (!mtp_gguf_path.empty()) {
+    if (!has_dflash_gguf && !mtp_gguf_path.empty()) {
         std::string mtp_err;
         if (mtp_ext_gguf.open(mtp_gguf_path, mtp_err)) {
             has_ext_mtp_gguf = true;
@@ -571,12 +591,21 @@ bool QwenEngine::init_from_gguf(const std::string& gguf_path, int max_context_ov
     if (mtp_depth_override >= 0) {
         cfg.mtp_depth = mtp_depth_override;
     }
+    if (has_dflash_gguf) {
+        int df_blk = 8;
+        if (auto it = dflash_gguf.kv_ints.find("dflash.block_size"); it != dflash_gguf.kv_ints.end() && it->second >= 2) {
+            df_blk = static_cast<int>(it->second);
+        }
+        if (dflash2_block_override_ > 0) df_blk = std::clamp(dflash2_block_override_, 2, df_blk);
+        cfg.mtp_depth = std::max(cfg.mtp_depth, df_blk - 1);
+    }
     cfg.strict_vram = strict_vram;
     ctx_.use_w4a8_prefill = cfg.enable_w4a8_prefill;
     weights_.config = cfg;
     weights_.total_weight_bytes = 0;
     weights_.active_weight_bytes_per_token = 0;
     weights_.mtp_head = MTPHeadWeights{};
+    weights_.dflash2_head = DFlash2HeadWeights{};
     clear_prefix_cache();
 
     // Load full GPT-2 byte-level BPE tokenizer from GGUF metadata
@@ -599,16 +628,22 @@ bool QwenEngine::init_from_gguf(const std::string& gguf_path, int max_context_ov
         if (cfg.mtp_depth == 0 && is_mtp_tensor(t.name)) continue;
         raw_bytes += t.byte_size;
     }
-    if (cfg.mtp_depth > 0 && has_ext_mtp_gguf) {
-        // Standalone MTP GGUF: exclude duplicate output.weight / token_embd.weight from VRAM estimate
-        for (const auto& t : mtp_ext_gguf.tensors) {
-            if (t.name == "output.weight" || t.name == "token_embd.weight") continue;
+    if (has_dflash_gguf) {
+        for (const auto& t : dflash_gguf.tensors) {
             raw_bytes += t.byte_size;
         }
-    }
-    if (cfg.mtp_depth > 0 && cfg.vocab_size > 65536) {
-        // Reserve ~85 MiB for FR-Spec W4 proposal head (65536 x H)
-        raw_bytes += static_cast<uint64_t>(65536) * cfg.hidden_size;
+    } else {
+        if (cfg.mtp_depth > 0 && has_ext_mtp_gguf) {
+            // Standalone MTP GGUF: exclude duplicate output.weight / token_embd.weight from VRAM estimate
+            for (const auto& t : mtp_ext_gguf.tensors) {
+                if (t.name == "output.weight" || t.name == "token_embd.weight") continue;
+                raw_bytes += t.byte_size;
+            }
+        }
+        if (cfg.mtp_depth > 0 && cfg.vocab_size > 65536) {
+            // Reserve ~85 MiB for FR-Spec W4 proposal head (65536 x H)
+            raw_bytes += static_cast<uint64_t>(65536) * cfg.hidden_size;
+        }
     }
     const uint64_t dev_raw_bytes = (raw_bytes > embd_raw_bytes) ? (raw_bytes - embd_raw_bytes) : raw_bytes;
     size_t arena_cap = static_cast<size_t>(static_cast<double>(dev_raw_bytes) * 1.10) + (64ULL * 1024ULL * 1024ULL);
@@ -1054,7 +1089,9 @@ bool QwenEngine::init_from_gguf(const std::string& gguf_path, int max_context_ov
         (mtp_src.find_tensor(mtp_blk_prefix + "eh_proj.weight") != nullptr) ||
         (mtp_src.find_tensor(mtp_blk_prefix + "nextn.eh_proj.weight") != nullptr);
 
-    if (cfg.mtp_depth == 0) {
+    if (has_dflash_gguf) {
+        weights_.mtp_head.enabled = false;
+    } else if (cfg.mtp_depth == 0) {
         if (has_mtp_tensors) {
             std::cout << "[carbide] MTP tensors present but mtp_depth=0; skipping upload to save VRAM." << std::endl;
         }
@@ -1406,7 +1443,181 @@ bool QwenEngine::init_from_gguf(const std::string& gguf_path, int max_context_ov
         }
     }
 
+    if (has_dflash_gguf) {
+        auto& df = weights_.dflash2_head;
+        auto& dc = df.config;
+        const size_t before_bytes = weights_.total_weight_bytes;
+        auto get_i = [&](const char* k, int def) {
+            auto it = dflash_gguf.kv_ints.find(k);
+            return (it != dflash_gguf.kv_ints.end()) ? static_cast<int>(it->second) : def;
+        };
+        auto get_f = [&](const char* k, float def) {
+            auto it = dflash_gguf.kv_floats.find(k);
+            return (it != dflash_gguf.kv_floats.end()) ? static_cast<float>(it->second) : def;
+        };
+        dc.num_layers        = get_i("dflash.block_count", 5);
+        dc.hidden_size       = get_i("dflash.embedding_length", cfg.hidden_size);
+        dc.intermediate_size = get_i("dflash.feed_forward_length", 6144);
+        dc.num_q_heads       = get_i("dflash.attention.head_count", 16);
+        dc.num_kv_heads      = get_i("dflash.attention.head_count_kv", 2);
+        dc.head_dim          = get_i("dflash.attention.key_length", 128);
+        dc.sliding_window    = get_i("dflash.attention.sliding_window", 2048);
+        dc.causal           = get_i("dflash.attention.causal", 0) != 0;
+        dc.block_size        = get_i("dflash.block_size", 8);
+        if (dflash2_block_override_ > 0) dc.block_size = std::clamp(dflash2_block_override_, 2, dc.block_size);
+        dc.vocab_size        = get_i("dflash.vocab_size", cfg.vocab_size);
+        dc.mask_token_id     = get_i("tokenizer.ggml.mask_token_id", 248077);
+        dc.conv_kernel_size  = get_i("dflash.conv_kernel_size", 2);
+        dc.conv_group_size   = get_i("dflash.conv_group_size", 16);
+        dc.selector_rank     = get_i("dflash.selector_rank", 256);
+        dc.selector_top_k    = get_i("dflash.selector_top_k", 16);
+        dc.rms_norm_eps      = get_f("dflash.attention.layer_norm_rms_epsilon", 1e-6f);
+        dc.rope_theta        = get_f("dflash.rope.freq_base", 10000000.0f);
+        if (auto it = dflash_gguf.kv_int_arrays.find("dflash.target_layers"); it != dflash_gguf.kv_int_arrays.end() && !it->second.empty()) {
+            dc.target_layer_ids.clear();
+            for (uint64_t v : it->second) dc.target_layer_ids.push_back(static_cast<int>(v));
+        }
+
+        auto df_upload_matrix = [&](const std::string& name) -> PackedWeightMatrix {
+            const auto* info = dflash_gguf.find_tensor(name);
+            if (!info || info->dims.size() < 2) return {};
+            auto rep = repack_gguf_matrix_to_b60(
+                dflash_gguf.tensor_data(*info), info->type,
+                static_cast<int>(info->dims[1]), static_cast<int>(info->dims[0]), name);
+            auto m = rep.upload_to_arena(weights_.weight_arena);
+            weights_.total_weight_bytes += m.total_bytes();
+            return m;
+        };
+        auto df_upload_vec_fp16 = [&](const std::string& name, int expected_len, float def_val) -> const half_t* {
+            const auto* info = dflash_gguf.find_tensor(name);
+            if (!info) return make_ones_vec(weights_.weight_arena, expected_len, def_val);
+            int len = static_cast<int>(info->dims[0]);
+            auto host_v = load_gguf_vec_as_fp16(dflash_gguf.tensor_data(*info), info->type, len);
+            if (len > expected_len) host_v.resize(expected_len);
+            half_t* dev = weights_.weight_arena.alloc<half_t>(host_v.size());
+            weights_.weight_arena.copy_from_host(dev, host_v.data(), host_v.size() * sizeof(half_t));
+            weights_.total_weight_bytes += host_v.size() * sizeof(half_t);
+            return dev;
+        };
+        auto df_upload_vec_fp32 = [&](const std::string& name, size_t expected_elems) -> const float* {
+            const auto* info = dflash_gguf.find_tensor(name);
+            if (!info) return nullptr;
+            size_t total = 1;
+            for (uint64_t d : info->dims) total *= static_cast<size_t>(d);
+            if (total > expected_elems) total = expected_elems;
+            std::vector<float> host_f(total);
+            if (info->type == GGMLType::F32) {
+                std::memcpy(host_f.data(), dflash_gguf.tensor_data(*info), total * sizeof(float));
+            } else if (info->type == GGMLType::BF16) {
+                const auto* bp = reinterpret_cast<const uint16_t*>(dflash_gguf.tensor_data(*info));
+                for (size_t i = 0; i < total; ++i) host_f[i] = bf16_to_float(bp[i]);
+            } else {
+                auto host_h = load_gguf_vec_as_fp16(dflash_gguf.tensor_data(*info), info->type, static_cast<int>(total));
+                for (size_t i = 0; i < total; ++i) host_f[i] = host_h[i].to_float();
+            }
+            float* dev = weights_.weight_arena.alloc<float>(total);
+            weights_.weight_arena.copy_from_host(dev, host_f.data(), total * sizeof(float));
+            weights_.total_weight_bytes += total * sizeof(float);
+            return dev;
+        };
+        auto df_upload_codebook = [&](const std::string& name) -> DFlash2Codebook {
+            DFlash2Codebook cb;
+            const auto* info = dflash_gguf.find_tensor(name);
+            if (!info || info->dims.size() < 2) return cb;
+            cb.rank       = static_cast<int>(info->dims[0]);
+            cb.vocab_size = static_cast<int>(info->dims[1]);
+            const uint8_t* raw = dflash_gguf.tensor_data(*info);
+            if (info->type == GGMLType::Q8_0 && (cb.rank % 32 == 0)) {
+                cb.is_q8_0   = true;
+                cb.row_bytes = static_cast<size_t>(cb.rank / 32) * sizeof(BlockQ8_0);
+                size_t total_b = static_cast<size_t>(cb.vocab_size) * cb.row_bytes;
+                uint8_t* dev = weights_.weight_arena.alloc<uint8_t>(total_b);
+                weights_.weight_arena.copy_from_host(dev, raw, total_b);
+                cb.data = dev;
+                weights_.total_weight_bytes += total_b;
+            } else {
+                cb.is_q8_0   = false;
+                cb.row_bytes = static_cast<size_t>(cb.rank) * sizeof(half_t);
+                size_t total_e = static_cast<size_t>(cb.vocab_size) * cb.rank;
+                std::vector<half_t> host_h(total_e);
+                if (info->type == GGMLType::BF16) {
+                    const auto* bp = reinterpret_cast<const uint16_t*>(raw);
+                    for (size_t i = 0; i < total_e; ++i) host_h[i] = half_t::from_float(bf16_to_float(bp[i]));
+                } else if (info->type == GGMLType::F16) {
+                    std::memcpy(host_h.data(), raw, total_e * sizeof(half_t));
+                } else {
+                    host_h = load_gguf_vec_as_fp16(raw, info->type, static_cast<int>(total_e));
+                }
+                half_t* dev = weights_.weight_arena.alloc<half_t>(total_e);
+                weights_.weight_arena.copy_from_host(dev, host_h.data(), total_e * sizeof(half_t));
+                cb.data = reinterpret_cast<const uint8_t*>(dev);
+                weights_.total_weight_bytes += total_e * sizeof(half_t);
+            }
+            return cb;
+        };
+
+        df.fc              = df_upload_matrix("fc.weight");
+        df.hidden_norm     = df_upload_vec_fp16("enc.output_norm.weight", dc.hidden_size, 1.0f);
+        df.output_norm     = df_upload_vec_fp16("output_norm.weight", dc.hidden_size, 1.0f);
+        df.selector_hidden = df_upload_matrix("selector_hidden.weight");
+        df.selector_pred   = df_upload_codebook("selector_predecessor.weight");
+        df.selector_succ   = df_upload_codebook("selector_successor.weight");
+
+        df.layers.resize(dc.num_layers);
+        for (int l = 0; l < dc.num_layers; ++l) {
+            std::string p = "blk." + std::to_string(l) + ".";
+            auto& dl = df.layers[l];
+            dl.attn_norm      = df_upload_vec_fp16(p + "attn_norm.weight", dc.hidden_size, 1.0f);
+            dl.attn_conv_base = df_upload_vec_fp32(p + "attn_conv_base", static_cast<size_t>(4) * dc.hidden_size);
+            dl.attn_conv_proj = df_upload_matrix(p + "attn_conv_proj.weight");
+            dl.w_q            = df_upload_matrix(p + "attn_q.weight");
+            dl.w_k            = df_upload_matrix(p + "attn_k.weight");
+            dl.w_v            = df_upload_matrix(p + "attn_v.weight");
+            dl.q_norm         = df_upload_vec_fp16(p + "attn_q_norm.weight", dc.head_dim, 1.0f);
+            dl.k_norm         = df_upload_vec_fp16(p + "attn_k_norm.weight", dc.head_dim, 1.0f);
+            dl.w_o            = df_upload_matrix(p + "attn_output.weight");
+            dl.ffn_norm       = df_upload_vec_fp16(p + "ffn_norm.weight", dc.hidden_size, 1.0f);
+            dl.ffn_conv_base  = df_upload_vec_fp32(p + "ffn_conv_base", static_cast<size_t>(4) * dc.hidden_size);
+            dl.ffn_conv_proj  = df_upload_matrix(p + "ffn_conv_proj.weight");
+            const auto* tg = dflash_gguf.find_tensor(p + "ffn_gate.weight");
+            const auto* tu = dflash_gguf.find_tensor(p + "ffn_up.weight");
+            if (tg && tu) {
+                auto rep_gu = repack_gguf_swiglu_to_b60(
+                    dflash_gguf.tensor_data(*tg), tg->type,
+                    dflash_gguf.tensor_data(*tu), tu->type,
+                    static_cast<int>(tg->dims[1]), static_cast<int>(tg->dims[0]));
+                dl.w_gate_up_swiglu = rep_gu.upload_to_arena(weights_.weight_arena);
+                weights_.total_weight_bytes += dl.w_gate_up_swiglu.total_bytes();
+            }
+            dl.w_down = df_upload_matrix(p + "ffn_down.weight");
+        }
+
+        // Pre-cache target token_embd[mask_token_id] on GPU for zero-sync block init
+        // (populated via lookup_embeddings_to_device right after init_scratch_and_kv so all quant types work)
+        half_t* mask_dev = weights_.weight_arena.alloc<half_t>(dc.hidden_size);
+        df.mask_embd = mask_dev;
+        weights_.total_weight_bytes += static_cast<size_t>(dc.hidden_size) * sizeof(half_t);
+
+        df.enabled = (df.fc.data != nullptr && !df.layers.empty() && df.layers[0].w_q.data != nullptr &&
+                      df.selector_hidden.data != nullptr && df.selector_pred.data != nullptr);
+        const size_t df_mib = (weights_.total_weight_bytes - before_bytes) / (1024 * 1024);
+        std::cout << "[carbide] Loaded DFlash2 draft model (" << dc.num_layers << " layers, B=" << dc.block_size
+                  << ", D=" << dc.head_dim << ", window=" << dc.sliding_window
+                  << ", causal=" << (dc.causal ? 1 : 0) << ", mask_id=" << dc.mask_token_id << ", taps=[";
+        for (size_t i = 0; i < dc.target_layer_ids.size(); ++i) {
+            std::cout << (i ? "," : "") << dc.target_layer_ids[i];
+        }
+        std::cout << "], " << df_mib << " MiB VRAM)" << std::endl;
+    }
+
     init_scratch_and_kv();
+    apply_dflash2_vocab_view();
+
+    if (weights_.dflash2_head.enabled && weights_.dflash2_head.mask_embd != nullptr) {
+        const int32_t mask_id = weights_.dflash2_head.config.mask_token_id;
+        lookup_embeddings_to_device(&mask_id, 1, const_cast<half_t*>(weights_.dflash2_head.mask_embd));
+        ctx_.sync();
+    }
 
     // Stack A 24 GiB VRAM Guardrail (22.5 GiB hard threshold to prevent silent Xe PCIe paging)
     const size_t total_vram_bytes = weights_.weight_arena.used_bytes() + scratch_arena_.used_bytes();
@@ -1493,6 +1704,21 @@ void QwenEngine::init_scratch_and_kv() {
                                 static_cast<size_t>(64) * std::max(1, cfg.hc_count) * 2 * H * sizeof(half_t) +
                                 sizeof(VerifyParams) + 4ULL * 1024ULL * 1024ULL;
 
+    size_t dflash_bytes = 0;
+    if (weights_.dflash2_head.enabled) {
+        const auto& dc = weights_.dflash2_head.config;
+        const int num_taps = static_cast<int>(dc.target_layer_ids.size());
+        const int B = dc.block_size;
+        dflash_bytes = DFlash2SlidingKVCache::required_bytes(dc) +
+            (static_cast<size_t>(chunk) * (num_taps * dc.hidden_size + dc.hidden_size + 2 * dc.kv_dim()) +
+             static_cast<size_t>(B) * (3 * dc.hidden_size + dc.conv_proj_dim() + dc.q_dim() + dc.intermediate_size + dc.selector_rank)) * sizeof(half_t) +
+            static_cast<size_t>(B) * dc.hidden_size * sizeof(float) +
+            static_cast<size_t>(dc.hidden_size) * sizeof(half_t) +
+            static_cast<size_t>(B) * ((weights_.lm_head.N + 255) / 256) * 16 * (sizeof(float) + sizeof(int32_t)) +
+            static_cast<size_t>(B) * dc.selector_top_k * (sizeof(int32_t) + sizeof(float)) +
+            64 * 1024;
+    }
+
     const size_t act_bytes =
         static_cast<size_t>(chunk) * sizeof(int32_t) +
         (static_cast<size_t>(chunk) * (2 * H + qkv_d + q_d + 2 * kv_d + q_d + std::max(1, cfg.num_experts) + H) +
@@ -1503,11 +1729,46 @@ void QwenEngine::init_scratch_and_kv() {
         moe_batched_bytes +
         w4a8_bytes +
         verify_bytes +
+        dflash_bytes +
         256 * 1024;
 
     init_arena(scratch_arena_, kv_bytes + gdn_bytes + act_bytes);
     kv_cache_.init(scratch_arena_, cfg, cfg.max_seq_len, extra_kv_layers);
     gdn_pool_.init(scratch_arena_, cfg);
+
+    for (int i = 0; i < 64; ++i) dflash2_tap_slot_[i] = -1;
+    if (weights_.dflash2_head.enabled) {
+        const auto& dc = weights_.dflash2_head.config;
+        const int num_taps = static_cast<int>(dc.target_layer_ids.size());
+        for (int s = 0; s < num_taps; ++s) {
+            int lid = dc.target_layer_ids[s];
+            if (lid >= 0 && lid < 64) dflash2_tap_slot_[lid] = s;
+        }
+        const int B = dc.block_size;
+        dflash2_kv_.init(scratch_arena_, dc);
+        buf_df_taps_        = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * num_taps * dc.hidden_size);
+        buf_df_ctx_h_       = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * dc.hidden_size);
+        buf_df_x_           = scratch_arena_.alloc<float>(static_cast<size_t>(B) * dc.hidden_size);
+        buf_df_anchor_emb_  = scratch_arena_.alloc<half_t>(dc.hidden_size);
+        buf_df_x_norm_      = scratch_arena_.alloc<half_t>(static_cast<size_t>(B) * dc.hidden_size);
+        buf_df_sub_in_      = scratch_arena_.alloc<half_t>(static_cast<size_t>(B) * dc.hidden_size);
+        buf_df_sub_out_     = scratch_arena_.alloc<half_t>(static_cast<size_t>(B) * dc.hidden_size);
+        buf_df_conv_proj_   = scratch_arena_.alloc<half_t>(static_cast<size_t>(B) * dc.conv_proj_dim());
+        buf_df_q_           = scratch_arena_.alloc<half_t>(static_cast<size_t>(B) * dc.q_dim());
+        buf_df_k_           = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * dc.kv_dim());
+        buf_df_v_           = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * dc.kv_dim());
+        buf_df_mlp_mid_     = scratch_arena_.alloc<half_t>(static_cast<size_t>(B) * dc.intermediate_size);
+        buf_df_sel_h_       = scratch_arena_.alloc<half_t>(static_cast<size_t>(B) * dc.selector_rank);
+        buf_df_topk_ids_    = scratch_arena_.alloc<int32_t>(static_cast<size_t>(B) * dc.selector_top_k);
+        buf_df_topk_vals_   = scratch_arena_.alloc<float>(static_cast<size_t>(B) * dc.selector_top_k);
+        const size_t part_elems = static_cast<size_t>(B) * ((weights_.lm_head.N + 255) / 256) * 16;
+        buf_df_part_vals_ = scratch_arena_.alloc<float>(part_elems);
+        buf_df_part_idx_  = scratch_arena_.alloc<int32_t>(part_elems);
+        buf_df_anchor_id_   = scratch_arena_.alloc<int32_t>(1);
+        buf_df_ctx_pos_     = scratch_arena_.alloc<int32_t>(1);
+        buf_df_draft_ids_   = scratch_arena_.alloc<int32_t>(B);
+        buf_df_draft_confs_ = scratch_arena_.alloc<float>(B);
+    }
 
     buf_token_ids_    = scratch_arena_.alloc<int32_t>(chunk);
     buf_x_            = scratch_arena_.alloc<half_t>(static_cast<size_t>(chunk) * H);
@@ -1619,6 +1880,9 @@ void QwenEngine::init_scratch_and_kv() {
     for (auto& pg : verify_pre_ple_graphs_) pg.reset();
     mtp_draft_graph_.reset();
     for (auto& dg : mtp_draft_k_graphs_) dg.reset();
+    dflash2_draft_graph_.reset();
+    dflash2_draft_graph_tried_ = false;
+    dflash2_draft_graph_ok_    = false;
     decode_graph_tried_    = false;
     decode_graph_ok_       = false;
     decode_graph_mode_     = 0;
@@ -1647,6 +1911,7 @@ void QwenEngine::clear_prefix_cache() {
 void QwenEngine::reset_state() {
     kv_cache_.reset();
     gdn_pool_.reset(scratch_arena_);
+    dflash2_kv_.reset();
     mtp_kv_seq_len_ = 0;
     if (buf_seen_tokens_) {
         scratch_arena_.zero_async(buf_seen_tokens_, static_cast<size_t>(weights_.config.vocab_size));
@@ -2206,8 +2471,11 @@ void QwenEngine::run_layer_weights(
                     fuse_hc ? buf_hc_R_ : nullptr,
                     fuse_hc ? inj_ptr   : nullptr,
                     fuse_hc ? cfg.hc_count : 0,
-                    fuse_hc ? inj_stride   : 0);
+                    fuse_hc ? inj_stride   : 0,
+                    fuse_hc ? df_epilogue_tap_dst_ : nullptr,
+                    static_cast<int>(weights_.dflash2_head.config.target_layer_ids.size()) * H);
                 fused_ffn_hc_write = fuse_hc;
+                if (fuse_hc && df_epilogue_tap_dst_ != nullptr) df_tap_done_ = true;
             }
         }
 
@@ -2239,9 +2507,33 @@ void QwenEngine::run_layer(
     int layer_idx, int kv_layer_idx, int start_pos, int M,
     const int32_t* dev_start_pos,
     const uint32_t* gdn_src_slots, const uint32_t* gdn_dst_slots) {
+    // DFlash2 taps the pre-layer input hidden state (hc_stream_mean(R) before layer_idx) for
+    // target_layer_ids = [20, 24, 28, 32, 36]. When layer_idx-1 ended in the batched-MoE HC
+    // reduce, that epilogue already wrote the tap; otherwise a standalone tap kernel runs here.
+    if (dflash2_enabled() && layer_idx >= 0 && layer_idx < 64 && dflash2_tap_slot_[layer_idx] >= 0) {
+        if (!df_tap_done_) {
+            const int num_taps = static_cast<int>(weights_.dflash2_head.config.target_layer_ids.size());
+            const bool has_hc  = weights_.layers[layer_idx].has_hc && weights_.config.hc_count > 1;
+            kernels::dflash2_tap_hc_hidden(
+                ctx_,
+                has_hc ? buf_hc_R_ : buf_x_,
+                buf_df_taps_,
+                dflash2_tap_slot_[layer_idx],
+                num_taps, M, weights_.config.hidden_size,
+                has_hc ? weights_.config.hc_count : 1);
+        }
+    }
+    df_tap_done_ = false;
+    const int nxt = layer_idx + 1;
+    df_epilogue_tap_dst_ =
+        (dflash2_enabled() && nxt < 64 && nxt < static_cast<int>(weights_.layers.size()) &&
+         dflash2_tap_slot_[nxt] >= 0 && weights_.config.hc_count > 1 && weights_.layers[nxt].has_hc)
+            ? buf_df_taps_ + static_cast<size_t>(dflash2_tap_slot_[nxt]) * weights_.config.hidden_size
+            : nullptr;
     run_layer_weights(
         weights_.layers[layer_idx], layer_idx - kv_layer_idx, kv_layer_idx,
         start_pos, M, dev_start_pos, gdn_src_slots, gdn_dst_slots);
+    df_epilogue_tap_dst_ = nullptr;
 }
 
 void QwenEngine::run_decode_m1_body(
@@ -2657,6 +2949,10 @@ std::vector<float> QwenEngine::forward(const std::vector<int32_t>& tokens, int s
                     }
                 }
             }
+            // Append target layer taps from this prefill chunk into DFlash2 sliding-window KV cache
+            if (dflash2_enabled()) {
+                dflash2_append_context(M);
+            }
         }
     }
 
@@ -2695,6 +2991,7 @@ void QwenEngine::run_verify_body(
     for (int l = 0; l < layer_beg; ++l) {
         if (weights_.layers[l].type != LayerType::GATED_DELTANET) ++kv_layer_idx;
     }
+    df_tap_done_ = false; // split bodies are captured separately: never rely on a fused tap across them
     for (int l = layer_beg; l < l_end; ++l) {
         run_layer(l, kv_layer_idx, start_pos, M, dev_start_pos, gdn_src_slots, gdn_dst_slots);
         if (weights_.layers[l].type != LayerType::GATED_DELTANET) {
@@ -3337,6 +3634,309 @@ int32_t QwenEngine::sample_token(
     return idx[0];
 }
 
+void QwenEngine::init_synthetic_dflash2(uint32_t seed) {
+    const auto& cfg = weights_.config;
+    const int H     = cfg.hidden_size;
+    auto& df        = weights_.dflash2_head;
+    df              = DFlash2HeadWeights{};
+    df.enabled      = true;
+    auto& dcfg      = df.config;
+    dcfg.num_layers        = 2;
+    dcfg.hidden_size       = H;
+    dcfg.intermediate_size = std::max(64, H * 2);
+    dcfg.num_q_heads       = cfg.num_q_heads;
+    dcfg.num_kv_heads      = cfg.num_kv_heads;
+    dcfg.head_dim          = cfg.head_dim;
+    dcfg.sliding_window    = 64;
+    dcfg.causal           = true;
+    dcfg.block_size        = (dflash2_block_override_ > 0) ? std::clamp(dflash2_block_override_, 2, 4) : 4;
+    dcfg.vocab_size        = cfg.vocab_size;
+    dcfg.mask_token_id     = std::min(1, cfg.vocab_size - 1);
+    dcfg.conv_kernel_size  = 2;
+    dcfg.conv_group_size   = std::min(16, H);
+    dcfg.selector_rank     = 32;
+    dcfg.selector_top_k    = std::min(8, cfg.vocab_size);
+    dcfg.rms_norm_eps      = cfg.rms_norm_eps;
+    dcfg.rope_theta        = cfg.rope_theta;
+    dcfg.target_layer_ids.clear();
+    int n_taps = std::min(2, cfg.num_layers);
+    for (int i = 0; i < n_taps; ++i) {
+        dcfg.target_layer_ids.push_back(cfg.num_layers - n_taps + i);
+    }
+
+    const int n_taps_i = static_cast<int>(dcfg.target_layer_ids.size());
+    const int q_dim    = dcfg.q_dim();
+    const int kv_dim   = dcfg.kv_dim();
+    const int conv_dim = dcfg.conv_proj_dim();
+    const int rank     = dcfg.selector_rank;
+
+    auto fill_f16 = [&](int n, float val) -> const half_t* {
+        std::vector<half_t> v(static_cast<size_t>(n), half_t::from_float(val));
+        half_t* ptr = weights_.weight_arena.alloc<half_t>(n);
+        weights_.weight_arena.copy_from_host(ptr, v.data(), static_cast<size_t>(n) * sizeof(half_t));
+        return ptr;
+    };
+    auto make_mat = [&](int N, int K, uint32_t s) -> PackedWeightMatrix {
+        std::vector<float> fp(static_cast<size_t>(N) * K);
+        uint32_t x = s ? s : 1;
+        for (size_t i = 0; i < fp.size(); ++i) {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            fp[i] = (static_cast<float>(x & 0xFFFF) / 32768.0f - 1.0f) * 0.04f;
+        }
+        auto rep = repack_gguf_matrix_to_b60(reinterpret_cast<const uint8_t*>(fp.data()), GGMLType::F32, N, K);
+        return rep.upload_to_arena(weights_.weight_arena);
+    };
+
+    df.fc              = make_mat(H, n_taps_i * H, seed + 1);
+    df.hidden_norm     = fill_f16(H, 1.0f);
+    df.output_norm     = fill_f16(H, 1.0f);
+    df.mask_embd       = fill_f16(H, 0.01f);
+    df.selector_hidden = make_mat(rank, H, seed + 2);
+
+    auto make_cb = [&](uint32_t s) -> DFlash2Codebook {
+        DFlash2Codebook cb;
+        cb.is_q8_0    = false;
+        cb.vocab_size = dcfg.vocab_size;
+        cb.rank       = rank;
+        cb.row_bytes  = static_cast<size_t>(rank) * sizeof(half_t);
+        std::vector<half_t> h(static_cast<size_t>(dcfg.vocab_size) * rank);
+        uint32_t x = s ? s : 1;
+        for (size_t i = 0; i < h.size(); ++i) {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            h[i] = half_t::from_float((static_cast<float>(x & 0xFFFF) / 32768.0f - 1.0f) * 0.05f);
+        }
+        uint8_t* ptr = weights_.weight_arena.alloc<uint8_t>(h.size() * sizeof(half_t));
+        weights_.weight_arena.copy_from_host(ptr, h.data(), h.size() * sizeof(half_t));
+        cb.data = ptr;
+        return cb;
+    };
+    df.selector_pred = make_cb(seed + 3);
+    df.selector_succ = make_cb(seed + 4);
+
+    df.layers.resize(dcfg.num_layers);
+    std::vector<float> conv_base(static_cast<size_t>(4) * H, 0.0f);
+    for (int h = 0; h < H; ++h) {
+        conv_base[0 * H + h] = 1.0f; // in tap 0
+        conv_base[2 * H + h] = 1.0f; // out tap 0
+    }
+    for (int l = 0; l < dcfg.num_layers; ++l) {
+        auto& lw = df.layers[l];
+        uint32_t ls = seed + 100u + static_cast<uint32_t>(l) * 17u;
+        lw.attn_norm = fill_f16(H, 1.0f);
+        float* ab = weights_.weight_arena.alloc<float>(static_cast<size_t>(4) * H);
+        weights_.weight_arena.copy_from_host(ab, conv_base.data(), conv_base.size() * sizeof(float));
+        lw.attn_conv_base = ab;
+        lw.attn_conv_proj = make_mat(conv_dim, H, ls + 1);
+        lw.w_q            = make_mat(q_dim, H, ls + 2);
+        lw.w_k            = make_mat(kv_dim, H, ls + 3);
+        lw.w_v            = make_mat(kv_dim, H, ls + 4);
+        lw.q_norm         = fill_f16(dcfg.head_dim, 1.0f);
+        lw.k_norm         = fill_f16(dcfg.head_dim, 1.0f);
+        lw.w_o            = make_mat(H, q_dim, ls + 5);
+
+        lw.ffn_norm = fill_f16(H, 1.0f);
+        float* fb = weights_.weight_arena.alloc<float>(static_cast<size_t>(4) * H);
+        weights_.weight_arena.copy_from_host(fb, conv_base.data(), conv_base.size() * sizeof(float));
+        lw.ffn_conv_base  = fb;
+        lw.ffn_conv_proj  = make_mat(conv_dim, H, ls + 6);
+        std::vector<float> gate_fp(static_cast<size_t>(dcfg.intermediate_size) * H, 0.01f);
+        std::vector<float> up_fp(static_cast<size_t>(dcfg.intermediate_size) * H, 0.01f);
+        auto rep_gu = repack_gguf_swiglu_to_b60(
+            reinterpret_cast<const uint8_t*>(gate_fp.data()), GGMLType::F32,
+            reinterpret_cast<const uint8_t*>(up_fp.data()), GGMLType::F32,
+            dcfg.intermediate_size, H);
+        lw.w_gate_up_swiglu = rep_gu.upload_to_arena(weights_.weight_arena);
+        lw.w_down         = make_mat(H, dcfg.intermediate_size, ls + 7);
+    }
+
+    if (weights_.config.mtp_depth < dcfg.block_size - 1) {
+        weights_.config.mtp_depth = dcfg.block_size - 1;
+    }
+    init_scratch_and_kv();
+    apply_dflash2_vocab_view();
+}
+
+void QwenEngine::apply_dflash2_vocab_view() {
+    df_lm_head_view_ = weights_.lm_head;
+    if (!dflash2_enabled() || dflash2_vocab_limit_ <= 0 || dflash2_vocab_limit_ >= weights_.lm_head.N) return;
+    // Prefix view: packed weights are n-tile-major, so the first n rows keep the same pointers.
+    const int n = std::max(16, (dflash2_vocab_limit_ / 16) * 16);
+    df_lm_head_view_.N = df_lm_head_view_.orig_N = n;
+    std::cout << "[carbide] DFlash2 draft vocab trimmed to " << n << " of " << weights_.lm_head.N << " ids" << std::endl;
+}
+
+void QwenEngine::dflash2_append_context(int M_ctx) {
+    if (!dflash2_enabled() || M_ctx <= 0) return;
+    const auto& df   = weights_.dflash2_head;
+    const auto& dcfg = df.config;
+    const int H      = dcfg.hidden_size;
+    const bool ops_diag = (diagnose_level_ == DiagnoseLevel::OPS);
+
+    ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::DFLASH_CTX_PROJ);
+    // Project concatenated [M_ctx, num_taps * H] target hidden states -> [M_ctx, H] + RMSNorm
+    kernels::linear_forward(ctx_, buf_df_taps_, df.fc, nullptr, buf_df_ctx_h_, M_ctx);
+    kernels::fused_rmsnorm(ctx_, buf_df_ctx_h_, df.hidden_norm, buf_df_ctx_h_, nullptr, nullptr,
+                           M_ctx, H, dcfg.rms_norm_eps, false);
+
+    // Project target context K/V for each DFlash2 layer and append into sliding-window ring KV
+    const int start_pos = dflash2_kv_.seq_len;
+    for (int l = 0; l < dcfg.num_layers; ++l) {
+        const auto& lw = df.layers[l];
+        kernels::linear_forward(ctx_, buf_df_ctx_h_, lw.w_k, nullptr, buf_df_k_, M_ctx);
+        kernels::linear_forward(ctx_, buf_df_ctx_h_, lw.w_v, nullptr, buf_df_v_, M_ctx);
+        kernels::dflash2_kv_append_and_rope(
+            ctx_, buf_df_k_, buf_df_v_, lw.k_norm,
+            dflash2_kv_.layer_k(l), dflash2_kv_.layer_v(l),
+            M_ctx, start_pos, nullptr,
+            dcfg.sliding_window, dcfg.num_kv_heads, dcfg.head_dim,
+            dcfg.rope_theta, dcfg.rms_norm_eps);
+    }
+    dflash2_kv_.seq_len += M_ctx;
+}
+
+std::vector<int32_t> QwenEngine::dflash2_draft_block(
+    int32_t anchor_token_id, int ctx_pos, std::vector<float>* out_confs) {
+    const auto& df   = weights_.dflash2_head;
+    const auto& dcfg = df.config;
+    const int B      = dcfg.block_size;
+    const int M_draft = B - 1;
+    const int H      = dcfg.hidden_size;
+    const bool diag_on  = (diagnose_level_ != DiagnoseLevel::OFF);
+    const bool ops_diag = (diagnose_level_ == DiagnoseLevel::OPS);
+
+    auto t0 = diag_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    // Stage anchor embedding plus anchor_id & ctx_pos scalars on device
+    lookup_embeddings_to_device(&anchor_token_id, 1, buf_df_anchor_emb_);
+    scratch_arena_.copy_from_host_async(buf_df_anchor_id_, &anchor_token_id, sizeof(int32_t));
+    scratch_arena_.copy_from_host_async(buf_df_ctx_pos_,   &ctx_pos,         sizeof(int32_t));
+    if (diag_on) { diag_report_.mtp_draft_embd_ms += elapsed_ms(t0); t0 = std::chrono::steady_clock::now(); }
+
+    auto run_body = [&](const int32_t* dev_cpos) {
+        kernels::dflash2_init_block_f32(ctx_, buf_df_anchor_emb_, df.mask_embd, buf_df_x_, B, H);
+
+        // 5-layer parallel block-diffusion backbone
+        {
+            ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::DFLASH_BACKBONE);
+            for (int l = 0; l < dcfg.num_layers; ++l) {
+                const auto& lw = df.layers[l];
+                // Attention sublayer wrapped by 2-tap grouped dynamic causal conv
+                kernels::dflash2_rmsnorm_f32_to_f16(
+                    ctx_, buf_df_x_, lw.attn_norm, buf_df_x_norm_, B, H, dcfg.rms_norm_eps);
+                kernels::linear_forward(ctx_, buf_df_x_norm_, lw.attn_conv_proj, nullptr, buf_df_conv_proj_, B);
+                kernels::dflash2_grouped_dynamic_conv_prepare(
+                    ctx_, buf_df_x_norm_, lw.attn_conv_base, buf_df_conv_proj_, buf_df_sub_in_,
+                    B, H, dcfg.conv_group_size);
+                kernels::linear_forward(ctx_, buf_df_sub_in_, lw.w_q, nullptr, buf_df_q_, B);
+                kernels::linear_forward(ctx_, buf_df_sub_in_, lw.w_k, nullptr, buf_df_k_, B);
+                kernels::linear_forward(ctx_, buf_df_sub_in_, lw.w_v, nullptr, buf_df_v_, B);
+                kernels::dflash2_sliding_gqa_attention(
+                    ctx_, buf_df_q_, buf_df_k_, buf_df_v_, lw.q_norm, lw.k_norm,
+                    dflash2_kv_.layer_k(l), dflash2_kv_.layer_v(l),
+                    buf_df_q_, B, ctx_pos, dev_cpos,
+                    dcfg.sliding_window, dcfg.num_q_heads, dcfg.num_kv_heads, dcfg.head_dim, dcfg.causal,
+                    dcfg.rope_theta, dcfg.rms_norm_eps);
+                kernels::linear_forward(ctx_, buf_df_q_, lw.w_o, nullptr, buf_df_sub_out_, B);
+                kernels::dflash2_grouped_dynamic_conv_finish(
+                    ctx_, buf_df_sub_out_, lw.attn_conv_base, buf_df_conv_proj_, buf_df_x_,
+                    B, H, dcfg.conv_group_size);
+
+                // MLP sublayer wrapped by 2-tap grouped dynamic causal conv
+                kernels::dflash2_rmsnorm_f32_to_f16(
+                    ctx_, buf_df_x_, lw.ffn_norm, buf_df_x_norm_, B, H, dcfg.rms_norm_eps);
+                kernels::linear_forward(ctx_, buf_df_x_norm_, lw.ffn_conv_proj, nullptr, buf_df_conv_proj_, B);
+                kernels::dflash2_grouped_dynamic_conv_prepare(
+                    ctx_, buf_df_x_norm_, lw.ffn_conv_base, buf_df_conv_proj_, buf_df_sub_in_,
+                    B, H, dcfg.conv_group_size);
+                kernels::fused_swiglu_forward(ctx_, buf_df_sub_in_, lw.w_gate_up_swiglu, buf_df_mlp_mid_, B);
+                kernels::linear_forward(ctx_, buf_df_mlp_mid_, lw.w_down, nullptr, buf_df_sub_out_, B);
+                kernels::dflash2_grouped_dynamic_conv_finish(
+                    ctx_, buf_df_sub_out_, lw.ffn_conv_base, buf_df_conv_proj_, buf_df_x_,
+                    B, H, dcfg.conv_group_size);
+            }
+            // Output RMSNorm over the M_draft = B - 1 masked positions (rows 1 .. B-1)
+            kernels::dflash2_rmsnorm_f32_to_f16(
+                ctx_, buf_df_x_ + H, df.output_norm, buf_df_x_norm_, M_draft, H, dcfg.rms_norm_eps);
+        }
+
+        // Unary logits via target lm_head + top-K extraction
+        {
+            ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::DFLASH_LM_HEAD);
+            kernels::dflash2_lm_head_topk(
+                ctx_, buf_df_x_norm_, df_lm_head_view_, buf_batch_logits_,
+                buf_df_part_vals_, buf_df_part_idx_,
+                buf_df_topk_ids_, buf_df_topk_vals_,
+                M_draft, df_lm_head_view_.N, dcfg.selector_top_k);
+        }
+
+        // Rank-256 CandidateSelector sequential path walk
+        {
+            ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::DFLASH_SELECTOR);
+            kernels::linear_forward(ctx_, buf_df_x_norm_, df.selector_hidden, nullptr, buf_df_sel_h_, M_draft);
+            kernels::dflash2_candidate_selector(
+                ctx_, buf_df_topk_ids_, buf_df_topk_vals_, buf_df_sel_h_,
+                df.selector_pred.data, df.selector_pred.is_q8_0,
+                df.selector_succ.data, df.selector_succ.is_q8_0,
+                buf_df_anchor_id_, buf_df_draft_ids_, buf_df_draft_confs_,
+                M_draft, dcfg.selector_top_k, weights_.config.vocab_size, dcfg.selector_rank);
+        }
+    };
+
+    if (ops_diag) {
+        run_body(buf_df_ctx_pos_);
+    } else if (!dflash2_draft_graph_tried_) {
+        dflash2_draft_graph_.reset();
+        dflash2_draft_graph_tried_ = true;
+        dflash2_draft_graph_ok_ = dflash2_draft_graph_.capture([&]() {
+            run_body(buf_df_ctx_pos_);
+        });
+        if (diag_on) { diag_report_.mtp_draft_capture_ms += elapsed_ms(t0); t0 = std::chrono::steady_clock::now(); }
+        std::cout << "[carbide] DFlash2DraftGraphCapture(B=" << B << "): "
+                  << (dflash2_draft_graph_ok_ ? "ENABLED (single-submit replay)" : "FALLBACK") << std::endl;
+        if (dflash2_draft_graph_ok_) {
+            dflash2_draft_graph_.replay_async();
+        } else {
+            run_body(buf_df_ctx_pos_);
+        }
+    } else if (dflash2_draft_graph_ok_) {
+        dflash2_draft_graph_.replay_async();
+    } else {
+        run_body(buf_df_ctx_pos_);
+    }
+    if (diag_on) { diag_report_.mtp_draft_exec_ms += elapsed_ms(t0); t0 = std::chrono::steady_clock::now(); }
+
+    std::vector<int32_t> drafted(M_draft, 0);
+    scratch_arena_.copy_to_host(drafted.data(), buf_df_draft_ids_, static_cast<size_t>(M_draft) * sizeof(int32_t));
+    if (out_confs) {
+        out_confs->assign(M_draft, 1.0f);
+        scratch_arena_.copy_to_host(out_confs->data(), buf_df_draft_confs_, static_cast<size_t>(M_draft) * sizeof(float));
+    }
+    if (dflash2_probe_) {
+        dflash2_probe_ = false;
+        const int K = dcfg.selector_top_k;
+        std::vector<int32_t> ids(static_cast<size_t>(M_draft) * K), pick(M_draft);
+        std::vector<float> vals(static_cast<size_t>(M_draft) * K), conf(M_draft);
+        scratch_arena_.copy_to_host(ids.data(), buf_df_topk_ids_, ids.size() * sizeof(int32_t));
+        scratch_arena_.copy_to_host(vals.data(), buf_df_topk_vals_, vals.size() * sizeof(float));
+        scratch_arena_.copy_to_host(pick.data(), buf_df_draft_ids_, pick.size() * sizeof(int32_t));
+        scratch_arena_.copy_to_host(conf.data(), buf_df_draft_confs_, conf.size() * sizeof(float));
+        std::cout << "[dflash2-probe] anchor=" << anchor_token_id << " pos=" << ctx_pos << "\n";
+        for (int t = 0; t < M_draft; ++t) {
+            std::cout << "[dflash2-probe] t=" << (t + 1) << " top16=[";
+            for (int k = 0; k < K; ++k) {
+                std::cout << (k ? "," : "") << ids[t * K + k] << ":" << std::fixed << std::setprecision(3) << vals[t * K + k];
+            }
+            std::cout << "] pick=" << pick[t] << " conf=" << conf[t] << "\n";
+        }
+        std::cout.unsetf(std::ios::floatfield);
+        std::cout << std::flush;
+    }
+    if (diag_on) {
+        diag_report_.mtp_draft_d2h_ms += elapsed_ms(t0);
+        diag_report_.mtp_draft_calls  += 1;
+    }
+    return drafted;
+}
+
 std::vector<int32_t> QwenEngine::generate(
     const std::vector<int32_t>& prompt_tokens,
     int max_new_tokens,
@@ -3365,14 +3965,22 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
     diag_phase_ = DiagPhase::PREFILL;
 
     int eff_mtp = (mtp_depth_override >= 0) ? mtp_depth_override : weights_.config.mtp_depth;
+    if (dflash2_enabled() && mtp_depth_override < 0) {
+        eff_mtp = std::max(eff_mtp, weights_.dflash2_head.config.block_size - 1);
+    }
+    if (dflash2_enabled() && eff_mtp > weights_.dflash2_head.config.block_size - 1) {
+        eff_mtp = weights_.dflash2_head.config.block_size - 1;
+    }
     if (weights_.config.arch == QwenArch::QWEN4_HYBRID && eff_mtp > 0) {
         // Verify batch of M = k_draft + 1 needs ring_size >= k_draft + 2 so
         // dst_slots[k_draft] never wraps onto committed_slot or spec_slot(0).
         const int max_gdn_mtp = (gdn_pool_.ring_size > 2) ? static_cast<int>(gdn_pool_.ring_size - 2) : 0;
         if (eff_mtp > max_gdn_mtp) eff_mtp = max_gdn_mtp;
     }
-    const bool use_mtp = (eff_mtp > 0 && weights_.mtp_head.enabled && max_new_tokens > 1);
-    stats_out.mtp_depth = use_mtp ? eff_mtp : 0;
+    const bool use_dflash2 = (eff_mtp > 0 && dflash2_enabled() && max_new_tokens > 1);
+    const bool use_mtp     = (!use_dflash2 && eff_mtp > 0 && weights_.mtp_head.enabled && max_new_tokens > 1);
+    const bool use_spec    = use_dflash2 || use_mtp;
+    stats_out.mtp_depth    = use_spec ? eff_mtp : 0;
 
     // 1. Prefill prompt (with single-user multi-turn prefix reuse + GDN checkpoint restore)
     std::vector<int32_t> out = prompt_tokens;
@@ -3390,6 +3998,9 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
         ++prefix_cache_hits_;
         kv_cache_.truncate(cached_len);
         mtp_kv_seq_len_ = cached_len;
+        if (dflash2_enabled()) {
+            dflash2_kv_.restore_checkpoint(scratch_arena_, cached_len);
+        }
         gdn_pool_.restore_checkpoint(scratch_arena_);
         ple_prev_tokens_[0] = cached_ple_prev_[0];
         ple_prev_tokens_[1] = cached_ple_prev_[1];
@@ -3430,6 +4041,9 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
     has_prefix_checkpoint_ = true;
     flush_pending_gdn_specla();
     gdn_pool_.save_checkpoint(scratch_arena_);
+    if (dflash2_enabled()) {
+        dflash2_kv_.save_checkpoint(scratch_arena_);
+    }
     cached_ple_prev_[0] = ple_prev_tokens_[0];
     cached_ple_prev_[1] = ple_prev_tokens_[1];
     if (buf_ple_hist_ && buf_ple_hist_ckpt_) {
@@ -3462,7 +4076,7 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
     int generated = 0;
 
     auto td0 = clock::now();
-    if (!use_mtp) {
+    if (!use_spec) {
         // Standard M=1 autoregressive decode (ALWAYS uses GPU argmax/sampling + DecodeGraphCapture, including presence_penalty!)
         const bool greedy_gpu = (sampling.temperature <= 1e-5f || sampling.top_k == 1) &&
                                 (sampling.presence_penalty <= 0.0f);
@@ -3524,13 +4138,67 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
             }
             const auto& mtp = weights_.mtp_head;
             const bool can_use_k_graph =
+                !use_dflash2 &&
                 !force_mtp_mismatch_ &&
                 (diagnose_level_ != DiagnoseLevel::OPS) &&
                 (k_draft >= 2) &&
                 (k_draft < VERIFY_GRAPH_CACHE_MAX) &&
                 ((mtp.has_draft_lm_head && mtp.has_draft_token_embd) || (!weights_.token_embd_on_host && !mtp.has_draft_lm_head));
 
-            if (can_use_k_graph) {
+            if (use_dflash2) {
+                const bool want_trim = (mtp_evict_alpha_ > 0.0f) || (mtp_conf_threshold_ > 0.0f);
+                const bool dr_was_tried = dflash2_draft_graph_tried_;
+                std::vector<float> draft_confs;
+                auto drafted = dflash2_draft_block(cur_tok, pos, want_trim ? &draft_confs : nullptr);
+                if (force_mtp_mismatch_) {
+                    for (int d = 0; d < static_cast<int>(drafted.size()); ++d) {
+                        drafted[d] = (drafted[d] + 1 + d) % weights_.config.vocab_size;
+                    }
+                }
+                double cur_dr_ms = std::chrono::duration<double, std::milli>(clock::now() - t_dr0).count();
+                if (dr_was_tried && diagnose_level_ != DiagnoseLevel::OPS) {
+                    if (draft_cost_ema_ms_ <= 0.0) draft_cost_ema_ms_ = cur_dr_ms;
+                    else draft_cost_ema_ms_ = 0.85 * draft_cost_ema_ms_ + 0.15 * cur_dr_ms;
+                }
+                int k_eff = std::min(k_draft, static_cast<int>(drafted.size()));
+                if (mtp_evict_alpha_ > 0.0f && static_cast<int>(draft_confs.size()) >= k_eff) {
+                    const double t_dr = (draft_cost_ema_ms_ > 0.0) ? draft_cost_ema_ms_ : 3.5;
+                    double best_rate = -1.0;
+                    double exp_tok = 1.0;
+                    double cum_p   = 1.0;
+                    const int k_lim = k_eff;
+                    for (int k = 1; k <= k_lim; ++k) {
+                        double q = std::clamp(static_cast<double>(draft_confs[k - 1]), 1e-4, 1.0);
+                        cum_p *= std::pow(q, static_cast<double>(mtp_evict_alpha_));
+                        exp_tok += cum_p;
+                        double c_ver = (k + 1 <= VERIFY_GRAPH_CACHE_MAX) ? verify_cost_ema_ms_[k + 1] : (14.0 + 1.2 * k);
+                        double rate = exp_tok / (t_dr + c_ver);
+                        if (rate > best_rate) {
+                            best_rate = rate;
+                            k_eff = k;
+                        }
+                    }
+                } else if (mtp_conf_threshold_ > 0.0f && static_cast<int>(draft_confs.size()) >= k_eff) {
+                    const int k_lim = k_eff;
+                    k_eff = 1;
+                    for (int d = 0; d < k_lim; ++d) {
+                        if (draft_confs[d] < mtp_conf_threshold_) {
+                            k_eff = std::max(1, d);
+                            break;
+                        }
+                        k_eff = d + 1;
+                    }
+                }
+                for (int d = 0; d < k_eff; ++d) {
+                    int32_t d_tok = drafted[d];
+                    verify_batch.push_back(d_tok);
+                    if (ple_table_data_ != nullptr) {
+                        start_ple_prefetch_slot(d + 1, d_tok, pf_p0, pf_p1);
+                        pf_p0 = pf_p1;
+                        pf_p1 = d_tok;
+                    }
+                }
+            } else if (can_use_k_graph) {
                 const bool want_trim = (mtp_evict_alpha_ > 0.0f) || (mtp_conf_threshold_ > 0.0f);
                 const bool dr_was_tried = mtp_draft_k_graph_tried_[k_draft];
                 std::vector<float> draft_confs;
@@ -3652,20 +4320,30 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
             if (stats_out.mtp_steps <= 3) {
                 std::cout << "[carbide] MTP step " << stats_out.mtp_steps
                           << ": draft=" << std::fixed << std::setprecision(2) << dr_ms
-                          << " ms | verify=" << vf_ms << " ms | accepted=" << accepted << "/" << k_draft << std::endl;
+                          << " ms | verify=" << vf_ms << " ms | accepted=" << accepted << "/" << k_draft;
+                if (use_dflash2) {
+                    std::cout << " | draft=[";
+                    for (int d = 0; d < std::min(k_draft, 4); ++d) std::cout << verify_batch[d + 1] << (d + 1 < std::min(k_draft, 4) ? "," : "");
+                    std::cout << "] tgt0=" << next_tok;
+                }
+                std::cout << std::endl;
             }
 
             // Promote committed hidden state & roll back KV cache + GDN ring buffer to exact accepted position
             auto t_pr0 = diag_on ? clock::now() : clock::time_point{};
-            const size_t hc_dim = static_cast<size_t>(weights_.config.hc_count) * H;
-            if ((weights_.config.hc_count > 1) && weights_.mtp_head.layer.has_hc) {
-                const half_t* committed_R = buf_hc_R_ + static_cast<size_t>(accepted) * hc_dim;
-                scratch_arena_.copy_device_to_device_async(buf_mtp_h_, committed_R, hc_dim * sizeof(half_t));
+            if (use_dflash2) {
+                dflash2_append_context(accepted + 1);
             } else {
-                const half_t* committed_h = weights_.has_output_hc
-                    ? (buf_x_norm_ + static_cast<size_t>(accepted) * H)
-                    : (buf_x_      + static_cast<size_t>(accepted) * H);
-                scratch_arena_.copy_device_to_device_async(buf_mtp_h_, committed_h, static_cast<size_t>(H) * sizeof(half_t));
+                const size_t hc_dim = static_cast<size_t>(weights_.config.hc_count) * H;
+                if ((weights_.config.hc_count > 1) && weights_.mtp_head.layer.has_hc) {
+                    const half_t* committed_R = buf_hc_R_ + static_cast<size_t>(accepted) * hc_dim;
+                    scratch_arena_.copy_device_to_device_async(buf_mtp_h_, committed_R, hc_dim * sizeof(half_t));
+                } else {
+                    const half_t* committed_h = weights_.has_output_hc
+                        ? (buf_x_norm_ + static_cast<size_t>(accepted) * H)
+                        : (buf_x_      + static_cast<size_t>(accepted) * H);
+                    scratch_arena_.copy_device_to_device_async(buf_mtp_h_, committed_h, static_cast<size_t>(H) * sizeof(half_t));
+                }
             }
             pos += (accepted + 1);
             kv_cache_.seq_len = pos;
@@ -3707,7 +4385,7 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
     stats_out.completion_tokens = generated;
 
     if (diag_on) {
-        bool any_mtp_k_ok = mtp_draft_graph_ok_;
+        bool any_mtp_k_ok = mtp_draft_graph_ok_ || dflash2_draft_graph_ok_;
         for (bool ok : mtp_draft_k_graph_ok_) any_mtp_k_ok = any_mtp_k_ok || ok;
         diag_report_.decode_graph_ok    = decode_graph_ok_;
         diag_report_.verify_graph_ok    = verify_graph_any_ok_;

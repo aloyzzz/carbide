@@ -197,7 +197,9 @@ void moe_grouped_batched_forward(
     half_t* hc_R_inout = nullptr,
     const half_t* hc_inject = nullptr,
     int hc_count = 0,
-    int hc_inj_stride = 0);
+    int hc_inj_stride = 0,
+    half_t* tap_out = nullptr,          // optional DFlash2 tap: [M, tap_row_stride] gets mean over HC streams
+    int tap_row_stride = 0);
 
 // Fused linear + Qwen4 HC write epilogue (eliminates standalone hc_write + [M, H] round-trip on Q8_0 o_proj)
 void linear_hc_write_forward(
@@ -620,7 +622,8 @@ void launch_moe_reduce_pairs_b60(
     sycl::half* x_res_inout,
     int32_t M, int32_t top_k, bool include_shared, bool shared_gated, int32_t hidden_size, bool add_residual,
     sycl::half* hc_R_inout = nullptr, const sycl::half* hc_inject = nullptr,
-    int32_t hc_count = 0, int32_t hc_inj_stride = 0);
+    int32_t hc_count = 0, int32_t hc_inj_stride = 0,
+    sycl::half* tap_out = nullptr, int32_t tap_row_stride = 0);
 
 // --- 128-GRF Decode Split-K & Grouped MoE Kernels ---
 template <int SPLIT_K, int GROUP_SIZE>
@@ -782,6 +785,13 @@ void launch_qwen_q6k_decode_nosplit_batch_argmax_b60(
     float* partial_vals, int32_t* partial_idxs,
     int32_t* out_ids,
     float* partial_sums = nullptr, float* out_max_prob = nullptr);
+void launch_qwen_q6k_decode_nosplit_batch_topk16_b60(
+    sycl::queue& q,
+    const sycl::half* X, const uint8_t* W_lo, const uint8_t* W_hi,
+    const sycl::half* Scales, const sycl::half* Bias,
+    int M, int N, int K, int vocab_size,
+    float* partial_vals, int32_t* partial_idxs,
+    int32_t* out_ids, float* out_vals);
 
 template <int SPLIT_K>
 void launch_qwen_q8_0_decode_splitk_b60(
@@ -846,6 +856,95 @@ void launch_b60_raw_stream_bw_probe(
     uint32_t* sink,
     size_t num_u32);
 #endif
+
+// ============================================================================
+// DFlash2 Parallel Block-Diffusion Draft Kernels
+// ============================================================================
+void dflash2_tap_hc_hidden(
+    ExecContext& ctx,
+    const half_t* src_R_or_x, // [M, hc * H] (or [M, H] when hc == 1)
+    half_t*       df_taps,    // [M, num_taps * H]
+    int tap_slot, int num_taps, int M, int H, int hc);
+
+void dflash2_init_block_f32(
+    ExecContext& ctx,
+    const half_t* anchor_emb,    // [H]
+    const half_t* mask_emb,      // [H]
+    float*        x_f32_out,     // [B, H]
+    int B, int H);
+
+void dflash2_rmsnorm_f32_to_f16(
+    ExecContext& ctx,
+    const float*  x_f32,         // [M, H]
+    const half_t* weight,        // [H]
+    half_t*       y_f16_out,     // [M, H]
+    int M, int H, float eps);
+
+void dflash2_grouped_dynamic_conv_prepare(
+    ExecContext& ctx,
+    const half_t* x_norm,        // [B, H]
+    const float*  conv_base,     // [2, 2, H]
+    const half_t* conv_proj_out, // [B, 4 * num_groups]
+    half_t*       y_out,         // [B, H]
+    int B, int H, int group_size);
+
+void dflash2_grouped_dynamic_conv_finish(
+    ExecContext& ctx,
+    const half_t* sub_out,       // [B, H]
+    const float*  conv_base,     // [2, 2, H]
+    const half_t* conv_proj_out, // [B, 4 * num_groups]
+    float*        x_res_inout,   // [B, H] FP32 residual stream
+    int B, int H, int group_size);
+
+void dflash2_kv_append_and_rope(
+    ExecContext& ctx,
+    const half_t* k_in,          // [M, num_kv_heads * head_dim]
+    const half_t* v_in,          // [M, num_kv_heads * head_dim]
+    const half_t* k_norm_w,      // [head_dim] (nullable)
+    half_t*       k_cache_layer, // [sliding_window, num_kv_heads * head_dim]
+    half_t*       v_cache_layer, // [sliding_window, num_kv_heads * head_dim]
+    int M, int start_pos, const int32_t* dev_start_pos,
+    int sliding_window, int num_kv_heads, int head_dim,
+    float rope_theta, float eps);
+
+void dflash2_sliding_gqa_attention(
+    ExecContext& ctx,
+    const half_t* q_in,          // [B, num_q_heads * head_dim]
+    const half_t* k_blk,         // [B, num_kv_heads * head_dim]
+    const half_t* v_blk,         // [B, num_kv_heads * head_dim]
+    const half_t* q_norm_w,      // [head_dim] (nullable)
+    const half_t* k_norm_w,      // [head_dim] (nullable)
+    const half_t* k_cache_layer, // [sliding_window, num_kv_heads * head_dim]
+    const half_t* v_cache_layer, // [sliding_window, num_kv_heads * head_dim]
+    half_t*       attn_out,      // [B, num_q_heads * head_dim]
+    int B, int ctx_pos, const int32_t* dev_ctx_pos,
+    int sliding_window, int num_q_heads, int num_kv_heads, int head_dim, bool causal,
+    float rope_theta, float eps);
+
+void dflash2_lm_head_topk(
+    ExecContext& ctx,
+    const half_t* x_norm,          // [M, H] (M = B - 1 = 7)
+    const PackedWeightMatrix& lm_head,
+    half_t*       logits_scratch,  // [M, vocab_size] (fallback only)
+    float*        partial_vals,    // [M, ceil(vocab_size / 256) * 16]
+    int32_t*      partial_idxs,    // [M, ceil(vocab_size / 256) * 16]
+    int32_t*      topk_ids_out,    // [M, top_k]
+    float*        topk_vals_out,   // [M, top_k]
+    int M, int vocab_size, int top_k);
+
+void dflash2_candidate_selector(
+    ExecContext& ctx,
+    const int32_t* topk_ids,        // [num_pos, top_k]
+    const float*   topk_vals,       // [num_pos, top_k]
+    const half_t*  sel_h,           // [num_pos, rank]
+    const uint8_t* pred_cb_data,    // [vocab_size, rank] (Q8_0 blocks or F16)
+    bool           pred_is_q8,
+    const uint8_t* succ_cb_data,    // [vocab_size, rank] (Q8_0 blocks or F16)
+    bool           succ_is_q8,
+    const int32_t* anchor_id_dev,   // [1]
+    int32_t*       draft_ids_out,   // [num_pos]
+    float*         draft_confs_out, // [num_pos]
+    int num_pos, int top_k, int vocab_size, int rank);
 
 } // namespace kernels
 } // namespace carbide

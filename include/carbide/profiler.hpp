@@ -55,6 +55,10 @@ enum class DiagOp : int {
     ARGMAX_SAMPLE,
     MTP_EH_PROJ,
     MTP_KV_PREFILL,
+    DFLASH_CTX_PROJ,
+    DFLASH_BACKBONE,
+    DFLASH_LM_HEAD,
+    DFLASH_SELECTOR,
     COUNT,
 };
 
@@ -81,6 +85,10 @@ inline const char* diag_op_name(DiagOp op) {
         case DiagOp::ARGMAX_SAMPLE:     return "argmax_sample";
         case DiagOp::MTP_EH_PROJ:       return "mtp_eh_proj";
         case DiagOp::MTP_KV_PREFILL:    return "mtp_kv_prefill";
+        case DiagOp::DFLASH_CTX_PROJ:   return "dflash_ctx_proj";
+        case DiagOp::DFLASH_BACKBONE:   return "dflash_backbone";
+        case DiagOp::DFLASH_LM_HEAD:    return "dflash_lm_head";
+        case DiagOp::DFLASH_SELECTOR:   return "dflash_selector";
         default:                        return "unknown";
     }
 }

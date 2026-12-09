@@ -479,13 +479,14 @@ flowchart TD
 `DecodeGraphCapture` wraps `sycl::ext::oneapi::experimental::command_graph` (modifiable → finalize → executable). `capture(body)` catches any exception and reports a fallback instead of crashing; `replay_async()` submits; `reset()` drops the executable. One-time graph capture latency is tracked separately (`mtp_draft_capture_ms` / `mtp_verify_capture_ms`) so `exec=` reflects pure replay cost.
 
 - `MutableDecodeArgs {token_id, seq_pos, kv_block_offset, spec_state_slot, rng_seed, temperature, top_p, top_k, presence_penalty}` lives in device USM. `update_args()` memcpys it, `device_args_ptr()` / `device_seq_pos_ptr()` hand device pointers to the recorded kernels so only scalars change per token.
-- `VerifyParams {pos_base, committed_slot, src_slots[16], dst_slots[16], rng_seed, gdn_commit_count, gdn_specla_bank}` is a mirror in device memory; `MAX_VERIFY_SPEC = 16` (MTP B=2..6, DFlash2 B=8..16).
+- `VerifyParams {pos_base, committed_slot, src_slots[16], dst_slots[16], rng_seed, gdn_commit_count, gdn_specla_bank}` is a mirror in device memory; `MAX_VERIFY_SPEC = 16` (MTP B=2..6, DFlash2 B≤8, so verify M≤8 and the fused verify argmax covers M≤8).
 
 | Graph | Key | Body |
 |---|---|---|
 | `decode_graph_` | `decode_graph_mode_` ∈ {1 logits, 2 greedy argmax, 3 device sample} | one M=1 token through all layers + head |
 | `verify_graphs_[1..8]` | per-`M` slot + `verify_graph_argmax_[M]` | M tokens through all layers + batched head (fused argmax when greedy) |
 | `mtp_draft_graph_` | single, only when drafting from `buf_mtp_h_` | one MTP draft step (+ fused argmax & `max_prob` confidence) |
+| `dflash2_draft_graph_` | single | full DFlash2 block draft: init block, 5 layers, top-16, selector |
 
 Graphs are invalidated by `init_scratch_and_kv()`. `DiagnoseLevel::OPS` bypasses all graphs (`run_decode_m1_body` / `run_verify_body` called directly) so per-op GPU timing is real.
 
@@ -515,6 +516,19 @@ sequenceDiagram
 - Commit: copy the accepted hidden state (HC-aware: `buf_hc_R_[accepted]`, or `buf_x_norm_`/`buf_x_[accepted]`), advance `pos` by `accepted+1`, set `kv_cache_.seq_len` and `mtp_kv_seq_len_`, and set `committed_slot = spec_slot(accepted)` — O(1) rollback of the GDN ring.
 - Committed ids are fed to `mark_seen_host_tokens` when `presence_penalty > 0`.
 - The first three rounds print `draft=` / `verify=` milliseconds; `set_force_mtp_mismatch(true)` perturbs every draft to prove rollback exactness in tests.
+
+## Speculative decoding (DFlash2)
+
+`--dflash-model PATH` loads a DFlash2 parallel block-diffusion draft GGUF (`dflash.*` keys, `include/carbide/dflash2.hpp`) instead of an MTP head; combining it with `--mtp-model` is an init error. It implies `mtp_depth = block_size − 1` unless `--mtp-depth` is given, and the GDN ring is widened to match.
+
+- **Context taps**: the pre-layer input (mean of the 4 HC streams of `R`) of target layers `dflash.target_layers = [20,24,28,32,36]` is written to `buf_df_taps_[m][slot][H]`. When layer `L−1` ends in the batched-MoE HC reduce (M>1), the tap is emitted by that epilogue (`moe_grouped_batched_forward(..., tap_out, tap_row_stride)` → `launch_moe_reduce_pairs_b60`), bit-identical to the standalone `dflash2_tap_hc_hidden` launch used otherwise (M=1, non-HC, split verify bodies). `dflash2_append_context` projects taps with `fc` + `hidden_norm` and appends per-layer K/V into an FP16 ring (`DFlash2SlidingKVCache`, sliding window 2048) holding only committed target context.
+- **Draft block** (`dflash2_draft_block`): rows `[anchor, mask×(B−1)]` in an FP32 residual (`buf_df_x_`); 5 dense layers, each attention and MLP sublayer wrapped by a 2-tap grouped dynamic causal conv; causal SWA GQA attention over ring + block; output norm on rows 1..B−1.
+- **Unary head**: target `output.weight` with fused Q6_K top-16 (`launch_qwen_q6k_decode_nosplit_batch_topk16_b60`, M≤8). `--dflash-vocab N` restricts it to ids `[0, N)` via a zero-copy prefix view (`df_lm_head_view_`; packed tiles are n-tile-major). Default 0 = full vocabulary.
+- **Selector**: rank-256 `selector_hidden` + Q8_0 predecessor/successor codebooks walk the top-16 candidates sequentially from the anchor, producing ids and confidences.
+- `--dflash-block N` truncates the block to `clamp(N, 2, GGUF block_size)`. This is exact for a causal draft. Verification, SpecLA GDN commit, EVICT trimming (`--mtp-evict-alpha`), PLE prefetch and prefix checkpoints of the draft KV reuse the MTP paths.
+- Diagnostics: `DiagOp` buckets `dflash_ctx_proj`, `dflash_backbone`, `dflash_lm_head`, `dflash_selector`. `--sanity-gguf --dflash-model ... --prompt TEXT` prints a one-shot `[dflash2-probe]` of the first block (top-16, pick, conf) and `tok/step`.
+
+Measured on the B60 (Qwen4-35B-A3B UD-Q4_K_S + Q8_0 draft, 256 greedy tokens): fixed B=8 averages 2.27 tok/step on code and 1.78 on prose. EVICT averages 2.44 and 1.88 tok/step at 99.5 and 82.4 tok/s, against 70.6 tok/s for M=1 and 136.7 tok/s for MTP depth 4. Draft cost per step: lm_head 3.24 ms, backbone 2.21 ms, ctx_proj 0.37 ms, selector 0.09 ms.
 
 ## Prefix reuse
 
@@ -577,12 +591,12 @@ Streaming returns `text/event-stream` with `Transfer-Encoding: chunked`: `send_s
 | `--selftest` | | `run_startup_selftest`, non-zero exit on failure |
 | `--inspect-gguf <f>` | | `summary()` |
 | `--repack <in.gguf> <out.b60w4>` | | `convert_gguf_to_b60w4`, prints elapsed ms |
-| `--sanity-gguf <f>` | `--mtp-depth`, `--mtp-model`, `--max-tokens`, `--max-context`, `--strict-vram` | real-tensor kernel check, then optional full GGUF+MTP generation |
+| `--sanity-gguf <f>` | `--mtp-depth`, `--mtp-model`, `--dflash-model`, `--dflash-block`, `--dflash-vocab`, `--prompt`, `--max-tokens`, `--max-context`, `--strict-vram` | real-tensor kernel check, then optional full GGUF+MTP/DFlash2 generation |
 | `--divergence-gguf <f> [shards...]` | | sampled packed-vs-dequantized output error by tensor role |
 | `--benchmark` | `--profile q4_k_m\|q4_k_l\|g128`, `--arch qwen2.5\|qwen3\|qwen3moe\|qwen4`, `--mtp-depth`, `--diagnose` | self-test, synthetic prefill/decode + MTP stats |
 | `--bench-qwen4-b60 [gguf]` | | SYCL-only: cold-L2 decode bandwidth, grouped/batched MoE, GDN, prefill DPAS, MTP projections |
-| `--serve` | `--host`, `--port`, `--model`, `--arch`, `--profile`, `--mtp-depth`, `--mtp-conf`, `--mtp-model`, `--ple-gguf`, `--max-context`, `--strict-vram`, `--diagnose`, `--diagnose-ops`, `--diagnose-level` | self-test, load, print roofline, serve |
-| `--diagnose` | `--model`, `--ple-gguf`, `--mtp-model`, `--mtp-depth`, `--mtp-conf`, `--max-context`, `--max-tokens`, `--prompt-tokens`, `--profile`, `--arch`, `--strict-vram` | warmup, then two passes: SUMMARY (graphs on) and OPS (graphs bypassed, capped at 16 tokens) |
+| `--serve` | `--host`, `--port`, `--model`, `--arch`, `--profile`, `--mtp-depth`, `--mtp-conf`, `--mtp-model`, `--dflash-model`, `--dflash-block`, `--dflash-vocab`, `--ple-gguf`, `--max-context`, `--strict-vram`, `--diagnose`, `--diagnose-ops`, `--diagnose-level` | self-test, load, print roofline, serve |
+| `--diagnose` | `--model`, `--ple-gguf`, `--mtp-model`, `--dflash-model`, `--dflash-block`, `--dflash-vocab`, `--mtp-depth`, `--mtp-conf`, `--max-context`, `--max-tokens`, `--prompt-tokens`, `--profile`, `--arch`, `--strict-vram` | warmup, then two passes: SUMMARY (graphs on) and OPS (graphs bypassed, capped at 16 tokens) |
 | `--run <b60w4>` | `--max-tokens` | load container and greedy-generate from `{1,2,3,4}` |
 
 `--serve` and `--benchmark` abort when the startup self-test fails; `--sanity-gguf` runs the real-tensor check first and only continues to generation when `--mtp-depth > 0`. `--serve` loads `.gguf` by extension, otherwise `.b60w4`, otherwise a synthetic preset.

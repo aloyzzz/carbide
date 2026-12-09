@@ -108,12 +108,16 @@ Example:
 ```
 
 ### `carbide --sanity-gguf <model.gguf> [flags]`
-Compares available real Q4_K, Q6_K, and Q8_0 tensors against FP32 dequantized references at M=1 and M=16, then loads the full model and greedily generates from `{1,42,17,99}` only when `--mtp-depth` is positive.
+Compares available real Q4_K, Q6_K, and Q8_0 tensors against FP32 dequantized references at M=1 and M=16, then loads the full model and greedily generates from `{1,42,17,99}` (or `--prompt`) only when `--mtp-depth` is positive or `--dflash-model` is given.
 
 | Flag | Default | Meaning |
 |---|---:|---|
 | `--mtp-depth N` | `0` | Enables the full-model generation check when positive. |
 | `--mtp-model PATH` | empty | Optional MTP model path. |
+| `--dflash-model PATH` | empty | DFlash2 draft GGUF; implies `--mtp-depth <block-1>` unless `--mtp-depth` is given; mutually exclusive with `--mtp-model`. Prints a one-shot `[dflash2-probe]` of the first draft block. |
+| `--dflash-block N` | GGUF | Draft block size, clamped to `[2, GGUF block_size]`. |
+| `--dflash-vocab N` | `0` | Draft top-16 over the first N token ids; 0 = full vocabulary. |
+| `--prompt TEXT` | none | Chat-formatted text prompt (BPE tokenizer); prints the decoded completion. |
 | `--max-tokens N` | `16` | Maximum generated tokens in the MTP check. |
 | `--max-context N` | `512` | Context length for loading the GGUF model. |
 | `--strict-vram` | off | Enables strict VRAM loading checks. |
@@ -174,6 +178,9 @@ Loads `--model` as GGUF when its extension is `.gguf` and otherwise as `.b60w4`,
 | `--model PATH` | none | GGUF or `.b60w4` model path. |
 | `--ple-gguf PATH` | none | Optional PLE GGUF path. |
 | `--mtp-model PATH` | none | Optional MTP model path. |
+| `--dflash-model PATH` | none | DFlash2 draft GGUF; implies `--mtp-depth <block-1>` unless `--mtp-depth` is given; mutually exclusive with `--mtp-model`. |
+| `--dflash-block N` | GGUF | Draft block size, clamped to `[2, GGUF block_size]`. |
+| `--dflash-vocab N` | `0` | Draft top-16 over the first N token ids; 0 = full vocabulary. |
 | `--mtp-depth N` | `3` | MTP depth. |
 | `--mtp-conf FLOAT` | `0` | MTP confidence threshold; zero leaves the engine default. |
 | `--max-context N` | `2048` | Context length. |
@@ -204,6 +211,9 @@ Runs the startup self-test, loads a `.gguf` or `.b60w4` model (or a synthetic ti
 | `--mtp-depth N` | `3` | MTP depth. |
 | `--mtp-conf FLOAT` | `0` | MTP confidence threshold; zero leaves the engine default. |
 | `--mtp-model PATH` | none | Optional MTP model path. |
+| `--dflash-model PATH` | none | DFlash2 draft GGUF; implies `--mtp-depth <block-1>` unless `--mtp-depth` is given; mutually exclusive with `--mtp-model`. |
+| `--dflash-block N` | GGUF | Draft block size, clamped to `[2, GGUF block_size]`. |
+| `--dflash-vocab N` | `0` | Draft top-16 over the first N token ids; 0 = full vocabulary. |
 | `--ple-gguf PATH` | none | Optional PLE GGUF path. |
 | `--max-context N` | `512` | GGUF context length or synthetic model sequence length. |
 | `--strict-vram` | off | Enables strict VRAM loading checks. |

@@ -2329,7 +2329,8 @@ void launch_moe_reduce_pairs_b60(
     const float* topk_weights,
     sycl::half* x_res_inout,
     int32_t M, int32_t top_k, bool include_shared, bool shared_gated, int32_t hidden_size, bool add_residual,
-    sycl::half* hc_R_inout, const sycl::half* hc_inject, int32_t hc_count, int32_t hc_inj_stride) {
+    sycl::half* hc_R_inout, const sycl::half* hc_inject, int32_t hc_count, int32_t hc_inj_stride,
+    sycl::half* tap_out, int32_t tap_row_stride) {
 
     const int chunks = hidden_size / 32;
     const int total_pairs = M * top_k;
@@ -2358,12 +2359,19 @@ void launch_moe_reduce_pairs_b60(
             if (hc_R_inout != nullptr && hc_inject != nullptr && hc_count > 0) {
                 const float inv_hc = 1.0f / static_cast<float>(hc_count);
                 const int eff_inj = (hc_inj_stride > 0) ? hc_inj_stride : hc_count;
+                simd<float, 32> tap_acc(0.0f);
                 for (int s = 0; s < hc_count; ++s) {
                     float inj = static_cast<float>(hc_inject[static_cast<size_t>(m) * eff_inj + s]);
                     float g   = 2.0f / (1.0f + sycl::exp(-inj * inv_hc));
                     sycl::half* r_ptr = hc_R_inout + (static_cast<size_t>(m) * hc_count + s) * hidden_size + h_off;
                     simd<float, 32> rv = block_load<sycl::half, 32>(r_ptr);
-                    block_store<sycl::half, 32>(r_ptr, simd<sycl::half, 32>(rv + acc * g));
+                    simd<sycl::half, 32> nv = simd<sycl::half, 32>(rv + acc * g);
+                    block_store<sycl::half, 32>(r_ptr, nv);
+                    tap_acc += simd<float, 32>(nv);
+                }
+                if (tap_out != nullptr) {
+                    block_store<sycl::half, 32>(tap_out + static_cast<size_t>(m) * tap_row_stride + h_off,
+                                                simd<sycl::half, 32>(tap_acc * inv_hc));
                 }
             } else {
                 if (add_residual) {

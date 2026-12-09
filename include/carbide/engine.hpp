@@ -1,5 +1,6 @@
 #pragma once
 
+#include "carbide/dflash2.hpp"
 #include "carbide/gguf.hpp"
 #include "carbide/kernels.hpp"
 #include "carbide/kv_cache.hpp"
@@ -40,7 +41,8 @@ struct QwenModelWeights {
     PackedWeightMatrix output_hc_up;             // [hc * H, hc_lr]
 
     std::vector<TransformerLayerWeights> layers;
-    MTPHeadWeights mtp_head; // Optional 1-layer W4A16 MTP speculative draft head
+    MTPHeadWeights     mtp_head;     // Optional 1-layer W4A16 MTP speculative draft head
+    DFlash2HeadWeights dflash2_head; // Optional 5-layer DFlash2 parallel block-diffusion draft head
     size_t total_weight_bytes            = 0;
     size_t active_weight_bytes_per_token = 0; // Accurate for MoE decode roofline
 };
@@ -81,7 +83,8 @@ public:
     // Automatically loads BPE tokenizer, repacks Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS/IQ4_NL to B60 VNNI-2
     bool init_from_gguf(const std::string& gguf_path, int max_context_override, std::string& err_out,
                         const std::string& ple_gguf_path = "", int mtp_depth_override = -1,
-                        const std::string& mtp_gguf_path = "", bool strict_vram = false);
+                        const std::string& mtp_gguf_path = "", bool strict_vram = false,
+                        const std::string& dflash_gguf_path = "");
 
     // Reset KV cache and GDN state for a new conversation
     void reset_state();
@@ -104,6 +107,13 @@ public:
     void set_mtp_evict_alpha(float alpha) { mtp_evict_alpha_ = alpha; }
     float mtp_evict_alpha() const { return mtp_evict_alpha_; }
     bool mtp_enabled() const { return weights_.mtp_head.enabled; }
+    bool dflash2_enabled() const { return weights_.dflash2_head.enabled; }
+    // DFlash2 knobs; block override and vocab limit must be set before init (buffers sized at init)
+    void set_dflash2_block_override(int b) { dflash2_block_override_ = b; }
+    void set_dflash2_vocab_limit(int n) { dflash2_vocab_limit_ = n; }
+    void set_dflash2_probe(bool on) { dflash2_probe_ = on; }
+    // Synthetic DFlash2 test initializer (attaches a synthetic 5-layer DFlash2 head to an initialized engine)
+    void init_synthetic_dflash2(uint32_t seed = 4242);
 
     // Two-level performance diagnosis mode (OFF, SUMMARY=graph-preserving, OPS=GPU-synced per-op)
     void set_diagnose_level(DiagnoseLevel lvl) { diagnose_level_ = lvl; }
@@ -178,6 +188,8 @@ private:
     int32_t mtp_draft_next(int32_t token_id, int mtp_pos, half_t* h_state_inout, float* out_max_prob = nullptr);
     std::vector<int32_t> mtp_draft_k(int32_t first_token_id, int start_pos, int k_draft, half_t* h_state_inout,
                                      std::vector<float>* out_confs = nullptr);
+    void dflash2_append_context(int M_ctx);
+    std::vector<int32_t> dflash2_draft_block(int32_t anchor_token_id, int ctx_pos, std::vector<float>* out_confs = nullptr);
     void flush_pending_gdn_specla();
 
 #ifdef CARBIDE_USE_SYCL
@@ -196,6 +208,18 @@ private:
     int first_ple_layer_ = -1;
     DecodeGraphCapture mtp_draft_graph_;
     std::array<DecodeGraphCapture, VERIFY_GRAPH_CACHE_MAX> mtp_draft_k_graphs_;
+    DFlash2SlidingKVCache dflash2_kv_;
+    DecodeGraphCapture    dflash2_draft_graph_;
+    bool                  dflash2_draft_graph_tried_ = false;
+    bool                  dflash2_draft_graph_ok_    = false;
+    int                   dflash2_tap_slot_[64]{}; // maps target layer_idx -> tap slot [0..4] or -1
+    PackedWeightMatrix    df_lm_head_view_;          // prefix view of lm_head for the draft top-16 (--dflash-vocab)
+    half_t*               df_epilogue_tap_dst_ = nullptr; // tap row target fused into the next MoE HC reduce
+    bool                  df_tap_done_ = false;
+    int                   dflash2_block_override_ = 0;
+    int                   dflash2_vocab_limit_ = 0;
+    bool                  dflash2_probe_ = false;
+    void apply_dflash2_vocab_view();
     MoEBatchedScratch  moe_batched_scratch_;
     VerifyParams       host_verify_params_{};
     VerifyParams*      dev_verify_params_ = nullptr;
@@ -249,6 +273,28 @@ private:
     int32_t* buf_mtp_draft_ids_= nullptr; // [MAX_VERIFY_SPEC] on-device multi-step draft output IDs
     float*   buf_mtp_draft_confs_ = nullptr; // [MAX_VERIFY_SPEC] on-device multi-step draft max_prob scalars
     int32_t* buf_mtp_step_pos_ = nullptr; // [MAX_VERIFY_SPEC] on-device per-step KV positions for k-step graph
+    // DFlash2 scratchpads (allocated only when dflash2_head.enabled)
+    half_t*  buf_df_taps_      = nullptr; // [max_chunk, num_taps * H] captured target layer hidden states
+    half_t*  buf_df_ctx_h_     = nullptr; // [max_chunk, H] projected target context hidden states
+    float*   buf_df_x_         = nullptr; // [B, H] FP32 block residual stream (preserves BF16 >65504 outliers!)
+    half_t*  buf_df_anchor_emb_= nullptr; // [H] staged anchor FP16 embedding before graph replay
+    half_t*  buf_df_x_norm_    = nullptr; // [B, H]
+    half_t*  buf_df_sub_in_    = nullptr; // [B, H] post-prepare-conv sublayer input
+    half_t*  buf_df_sub_out_   = nullptr; // [B, H] raw sublayer output before finish-conv
+    half_t*  buf_df_conv_proj_ = nullptr; // [B, conv_proj_dim] (8 x 512)
+    half_t*  buf_df_q_         = nullptr; // [B, q_dim] (8 x 2048)
+    half_t*  buf_df_k_         = nullptr; // [max_chunk, kv_dim] (256 x 256)
+    half_t*  buf_df_v_         = nullptr; // [max_chunk, kv_dim] (256 x 256)
+    half_t*  buf_df_mlp_mid_   = nullptr; // [B, intermediate_size] (8 x 6144)
+    half_t*  buf_df_sel_h_     = nullptr; // [B - 1, selector_rank] (7 x 256)
+    int32_t* buf_df_topk_ids_  = nullptr; // [B - 1, selector_top_k] (7 x 16)
+    float*   buf_df_topk_vals_ = nullptr; // [B - 1, selector_top_k] (7 x 16)
+    float*   buf_df_part_vals_ = nullptr; // [B, ceil(vocab / 256) * 16]
+    int32_t* buf_df_part_idx_  = nullptr; // [B, ceil(vocab / 256) * 16]
+    int32_t* buf_df_anchor_id_ = nullptr; // [1] device anchor token ID
+    int32_t* buf_df_ctx_pos_   = nullptr; // [1] device current draft KV seq_len
+    int32_t* buf_df_draft_ids_ = nullptr; // [B - 1] selected draft token IDs (7)
+    float*   buf_df_draft_confs_ = nullptr; // [B - 1] selected draft confidences (7)
     // Qwen4 QSA long-context sparse indexer scratch (active when seq_len > 2560)
     int8_t*  buf_qsa_k_blk_    = nullptr; // [max_qsa_blocks, 128]
     half_t*  buf_qsa_k_sc_     = nullptr; // [max_qsa_blocks]

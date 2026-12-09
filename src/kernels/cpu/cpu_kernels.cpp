@@ -806,7 +806,9 @@ void moe_grouped_batched_forward(
     half_t* hc_R_inout,
     const half_t* hc_inject,
     int hc_count,
-    int hc_inj_stride) {
+    int hc_inj_stride,
+    half_t* tap_out,
+    int tap_row_stride) {
 
     const int total_pairs = M * top_k;
     const int w_stride = table.shared_gated ? (top_k + 1) : top_k;
@@ -964,12 +966,15 @@ void moe_grouped_batched_forward(
             if (hc_R_inout != nullptr && hc_inject != nullptr && hc_count > 0) {
                 const float inv_hc = 1.0f / static_cast<float>(hc_count);
                 const int eff_inj = (hc_inj_stride > 0) ? hc_inj_stride : hc_count;
+                float tap_sum = 0.0f;
                 for (int s = 0; s < hc_count; ++s) {
                     float inj = hc_inject[static_cast<size_t>(m) * eff_inj + s].to_float();
                     float g   = 2.0f / (1.0f + std::exp(-inj * inv_hc));
                     half_t& r = hc_R_inout[(static_cast<size_t>(m) * hc_count + s) * H + h];
                     r = half_t::from_float(r.to_float() + acc * g);
+                    tap_sum += r.to_float();
                 }
+                if (tap_out) tap_out[static_cast<size_t>(m) * tap_row_stride + h] = half_t::from_float(tap_sum * inv_hc);
             } else {
                 float base = add_residual ? res_m[h].to_float() : 0.0f;
                 res_m[h] = half_t::from_float(base + acc);
@@ -1858,6 +1863,335 @@ void qwen4_ple_postops(
             float silu_c = conv / (1.0f + std::exp(-conv));
             r_m[ch] = half_t::from_float(r_m[ch].to_float() + gated_buf[ch] + silu_c);
         }
+    }
+}
+
+// ============================================================================
+// DFlash2 Parallel Block-Diffusion Draft Kernels (CPU Reference)
+// ============================================================================
+void dflash2_tap_hc_hidden(
+    ExecContext& /*ctx*/,
+    const half_t* src_R_or_x,
+    half_t*       df_taps,
+    int tap_slot, int num_taps, int M, int H, int hc) {
+    const float inv_hc = (hc > 1) ? (1.0f / static_cast<float>(hc)) : 1.0f;
+    for (int m = 0; m < M; ++m) {
+        half_t* dst = df_taps + (static_cast<size_t>(m) * num_taps + tap_slot) * H;
+        if (hc <= 1) {
+            std::memcpy(dst, src_R_or_x + static_cast<size_t>(m) * H, static_cast<size_t>(H) * sizeof(half_t));
+        } else {
+            const half_t* r_m = src_R_or_x + static_cast<size_t>(m) * hc * H;
+            for (int h = 0; h < H; ++h) {
+                float s = 0.0f;
+                for (int c = 0; c < hc; ++c) s += r_m[static_cast<size_t>(c) * H + h].to_float();
+                dst[h] = half_t::from_float(s * inv_hc);
+            }
+        }
+    }
+}
+
+void dflash2_grouped_dynamic_conv_prepare(
+    ExecContext& /*ctx*/,
+    const half_t* x_norm,
+    const float*  conv_base,
+    const half_t* conv_proj_out,
+    half_t*       y_out,
+    int B, int H, int group_size) {
+    const int G = H / group_size;
+    const float* base_in0 = conv_base + 0 * H;
+    const float* base_in1 = conv_base + 1 * H;
+    for (int t = 0; t < B; ++t) {
+        const half_t* x_cur  = x_norm + static_cast<size_t>(t) * H;
+        const half_t* x_prev = (t > 0) ? (x_norm + static_cast<size_t>(t - 1) * H) : nullptr;
+        const half_t* proj_t = conv_proj_out + static_cast<size_t>(t) * 4 * G;
+        half_t*       y_t    = y_out + static_cast<size_t>(t) * H;
+        for (int h = 0; h < H; ++h) {
+            int g = h / group_size;
+            float w0 = base_in0[h] + proj_t[0 * G + g].to_float();
+            float w1 = base_in1[h] + proj_t[1 * G + g].to_float();
+            float v  = w0 * x_cur[h].to_float();
+            if (x_prev) v += w1 * x_prev[h].to_float();
+            y_t[h] = half_t::from_float(v);
+        }
+    }
+}
+
+void dflash2_init_block_f32(
+    ExecContext& /*ctx*/,
+    const half_t* anchor_emb,
+    const half_t* mask_emb,
+    float*        x_f32_out,
+    int B, int H) {
+    for (int t = 0; t < B; ++t) {
+        const half_t* src = (t == 0) ? anchor_emb : mask_emb;
+        float* dst = x_f32_out + static_cast<size_t>(t) * H;
+        for (int h = 0; h < H; ++h) dst[h] = src[h].to_float();
+    }
+}
+
+void dflash2_rmsnorm_f32_to_f16(
+    ExecContext& /*ctx*/,
+    const float*  x_f32,
+    const half_t* weight,
+    half_t*       y_f16_out,
+    int M, int H, float eps) {
+    for (int m = 0; m < M; ++m) {
+        const float* xr = x_f32 + static_cast<size_t>(m) * H;
+        half_t*      yr = y_f16_out + static_cast<size_t>(m) * H;
+        double sq = 0.0;
+        for (int h = 0; h < H; ++h) sq += static_cast<double>(xr[h]) * static_cast<double>(xr[h]);
+        float inv_rms = static_cast<float>(1.0 / std::sqrt(sq / static_cast<double>(H) + static_cast<double>(eps)));
+        for (int h = 0; h < H; ++h) {
+            yr[h] = half_t::from_float(xr[h] * inv_rms * weight[h].to_float());
+        }
+    }
+}
+
+void dflash2_grouped_dynamic_conv_finish(
+    ExecContext& /*ctx*/,
+    const half_t* sub_out,
+    const float*  conv_base,
+    const half_t* conv_proj_out,
+    float*        x_res_inout,
+    int B, int H, int group_size) {
+    const int G = H / group_size;
+    const float* base_out0 = conv_base + 2 * H;
+    const float* base_out1 = conv_base + 3 * H;
+    for (int t = 0; t < B; ++t) {
+        const half_t* s_cur  = sub_out + static_cast<size_t>(t) * H;
+        const half_t* s_prev = (t > 0) ? (sub_out + static_cast<size_t>(t - 1) * H) : nullptr;
+        const half_t* proj_t = conv_proj_out + static_cast<size_t>(t) * 4 * G;
+        float*        r_t    = x_res_inout + static_cast<size_t>(t) * H;
+        for (int h = 0; h < H; ++h) {
+            int g = h / group_size;
+            float w0 = base_out0[h] + proj_t[2 * G + g].to_float();
+            float w1 = base_out1[h] + proj_t[3 * G + g].to_float();
+            float v  = w0 * s_cur[h].to_float();
+            if (s_prev) v += w1 * s_prev[h].to_float();
+            r_t[h] += v;
+        }
+    }
+}
+
+static void cpu_qk_norm_rope_vec(
+    const half_t* src, const half_t* norm_w, float* dst,
+    int head_dim, int pos, float rope_theta, float eps) {
+    float sq = 0.0f;
+    for (int d = 0; d < head_dim; ++d) {
+        float v = src[d].to_float();
+        dst[d] = v;
+        sq += v * v;
+    }
+    if (norm_w != nullptr) {
+        float inv_rms = 1.0f / std::sqrt(sq / static_cast<float>(head_dim) + eps);
+        for (int d = 0; d < head_dim; ++d) dst[d] = dst[d] * inv_rms * norm_w[d].to_float();
+    }
+    const int half_d = head_dim / 2;
+    for (int d = 0; d < half_d; ++d) {
+        float freq = 1.0f / std::pow(rope_theta, static_cast<float>(2 * d) / static_cast<float>(head_dim));
+        float ang  = static_cast<float>(pos) * freq;
+        float c = std::cos(ang), s = std::sin(ang);
+        float x0 = dst[d], x1 = dst[d + half_d];
+        dst[d]          = x0 * c - x1 * s;
+        dst[d + half_d] = x0 * s + x1 * c;
+    }
+}
+
+void dflash2_kv_append_and_rope(
+    ExecContext& /*ctx*/,
+    const half_t* k_in,
+    const half_t* v_in,
+    const half_t* k_norm_w,
+    half_t*       k_cache_layer,
+    half_t*       v_cache_layer,
+    int M, int start_pos, const int32_t* dev_start_pos,
+    int sliding_window, int num_kv_heads, int head_dim,
+    float rope_theta, float eps) {
+    const int base_pos = dev_start_pos ? *dev_start_pos : start_pos;
+    const int kv_dim   = num_kv_heads * head_dim;
+    std::vector<float> tmp(head_dim);
+    for (int m = 0; m < M; ++m) {
+        const int pos  = base_pos + m;
+        const int slot = pos % sliding_window;
+        const half_t* km = k_in + static_cast<size_t>(m) * kv_dim;
+        const half_t* vm = v_in + static_cast<size_t>(m) * kv_dim;
+        half_t* kd = k_cache_layer + static_cast<size_t>(slot) * kv_dim;
+        half_t* vd = v_cache_layer + static_cast<size_t>(slot) * kv_dim;
+        for (int kh = 0; kh < num_kv_heads; ++kh) {
+            cpu_qk_norm_rope_vec(km + kh * head_dim, k_norm_w, tmp.data(), head_dim, pos, rope_theta, eps);
+            for (int d = 0; d < head_dim; ++d) kd[kh * head_dim + d] = half_t::from_float(tmp[d]);
+        }
+        std::memcpy(vd, vm, static_cast<size_t>(kv_dim) * sizeof(half_t));
+    }
+}
+
+void dflash2_sliding_gqa_attention(
+    ExecContext& /*ctx*/,
+    const half_t* q_in,
+    const half_t* k_blk,
+    const half_t* v_blk,
+    const half_t* q_norm_w,
+    const half_t* k_norm_w,
+    const half_t* k_cache_layer,
+    const half_t* v_cache_layer,
+    half_t*       attn_out,
+    int B, int ctx_pos, const int32_t* dev_ctx_pos,
+    int sliding_window, int num_q_heads, int num_kv_heads, int head_dim,
+    bool causal, float rope_theta, float eps) {
+    const int c_pos  = dev_ctx_pos ? *dev_ctx_pos : ctx_pos;
+    const int q_dim  = num_q_heads  * head_dim;
+    const int kv_dim = num_kv_heads * head_dim;
+    const int gqa_ratio = num_q_heads / num_kv_heads;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    // Pre-apply QK-norm + RoPE to ephemeral block K (never written to cache)
+    std::vector<float> k_blk_rot(static_cast<size_t>(B) * kv_dim);
+    for (int t = 0; t < B; ++t) {
+        for (int kh = 0; kh < num_kv_heads; ++kh) {
+            cpu_qk_norm_rope_vec(
+                k_blk + static_cast<size_t>(t) * kv_dim + kh * head_dim,
+                k_norm_w,
+                k_blk_rot.data() + static_cast<size_t>(t) * kv_dim + kh * head_dim,
+                head_dim, c_pos + t, rope_theta, eps);
+        }
+    }
+
+    std::vector<float> q_rot(head_dim);
+    const int max_ctx_len = std::max(0, std::min(c_pos, sliding_window));
+    std::vector<float> scores(static_cast<size_t>(max_ctx_len + B));
+    for (int t = 0; t < B; ++t) {
+        const int ctx_len = std::max(0, std::min(c_pos, sliding_window - 1 - t));
+        const int ctx_start = c_pos - ctx_len;
+        const int n_blk = causal ? t + 1 : B;
+        const int total_keys = ctx_len + n_blk;
+        for (int qh = 0; qh < num_q_heads; ++qh) {
+            const int kh = qh / gqa_ratio;
+            cpu_qk_norm_rope_vec(
+                q_in + static_cast<size_t>(t) * q_dim + qh * head_dim,
+                q_norm_w, q_rot.data(), head_dim, c_pos + t, rope_theta, eps);
+
+            float max_s = -1e30f;
+            for (int i = 0; i < total_keys; ++i) {
+                float dot = 0.0f;
+                if (i < ctx_len) {
+                    int slot = (ctx_start + i) % sliding_window;
+                    const half_t* kp = k_cache_layer + static_cast<size_t>(slot) * kv_dim + kh * head_dim;
+                    for (int d = 0; d < head_dim; ++d) dot += q_rot[d] * kp[d].to_float();
+                } else {
+                    int bt = i - ctx_len;
+                    const float* kp = k_blk_rot.data() + static_cast<size_t>(bt) * kv_dim + kh * head_dim;
+                    for (int d = 0; d < head_dim; ++d) dot += q_rot[d] * kp[d];
+                }
+                float s = dot * scale;
+                scores[i] = s;
+                if (s > max_s) max_s = s;
+            }
+            float sum_e = 0.0f;
+            for (int i = 0; i < total_keys; ++i) {
+                scores[i] = std::exp(scores[i] - max_s);
+                sum_e += scores[i];
+            }
+            float inv_sum = 1.0f / sum_e;
+            std::vector<float> out_acc(head_dim, 0.0f);
+            for (int i = 0; i < total_keys; ++i) {
+                float p = scores[i] * inv_sum;
+                const half_t* vp = (i < ctx_len)
+                    ? (v_cache_layer + static_cast<size_t>((ctx_start + i) % sliding_window) * kv_dim + kh * head_dim)
+                    : (v_blk + static_cast<size_t>(i - ctx_len) * kv_dim + kh * head_dim);
+                for (int d = 0; d < head_dim; ++d) out_acc[d] += p * vp[d].to_float();
+            }
+            half_t* dst = attn_out + static_cast<size_t>(t) * q_dim + qh * head_dim;
+            for (int d = 0; d < head_dim; ++d) dst[d] = half_t::from_float(out_acc[d]);
+        }
+    }
+}
+
+void dflash2_lm_head_topk(
+    ExecContext& ctx,
+    const half_t* x_norm,
+    const PackedWeightMatrix& lm_head,
+    half_t*       logits_scratch,
+    float*        /*partial_vals*/,
+    int32_t*      /*partial_idxs*/,
+    int32_t*      topk_ids_out,
+    float*        topk_vals_out,
+    int M, int vocab_size, int top_k) {
+    linear_forward(ctx, x_norm, lm_head, nullptr, logits_scratch, M);
+    for (int m = 0; m < M; ++m) {
+        const half_t* row = logits_scratch + static_cast<size_t>(m) * vocab_size;
+        std::vector<std::pair<float, int32_t>> top(static_cast<size_t>(top_k), {-1e30f, 0});
+        for (int v = 0; v < vocab_size; ++v) {
+            float val = row[v].to_float();
+            if (val > top.back().first) {
+                top.back() = {val, v};
+                for (int j = top_k - 1; j > 0 && top[j].first > top[j - 1].first; --j) {
+                    std::swap(top[j], top[j - 1]);
+                }
+            }
+        }
+        for (int k = 0; k < top_k; ++k) {
+            topk_vals_out[m * top_k + k] = top[k].first;
+            topk_ids_out [m * top_k + k] = top[k].second;
+        }
+    }
+}
+
+static void cpu_load_cb_row(const uint8_t* data, bool is_q8, int tok, int vocab_size, int rank, float* out) {
+    int idx = std::clamp(tok, 0, vocab_size - 1);
+    if (is_q8) {
+        const int nb = rank / 32;
+        const uint8_t* row = data + static_cast<size_t>(idx) * nb * 34;
+        for (int b = 0; b < nb; ++b) {
+            half_t dh;
+            std::memcpy(&dh, row + b * 34, 2);
+            float d = dh.to_float();
+            const int8_t* qs = reinterpret_cast<const int8_t*>(row + b * 34 + 2);
+            for (int j = 0; j < 32; ++j) out[b * 32 + j] = d * static_cast<float>(qs[j]);
+        }
+    } else {
+        const half_t* row = reinterpret_cast<const half_t*>(data) + static_cast<size_t>(idx) * rank;
+        for (int r = 0; r < rank; ++r) out[r] = row[r].to_float();
+    }
+}
+
+void dflash2_candidate_selector(
+    ExecContext& /*ctx*/,
+    const int32_t* topk_ids,
+    const float*   topk_vals,
+    const half_t*  sel_h,
+    const uint8_t* pred_cb_data,
+    bool           pred_is_q8,
+    const uint8_t* succ_cb_data,
+    bool           succ_is_q8,
+    const int32_t* anchor_id_dev,
+    int32_t*       draft_ids_out,
+    float*         draft_confs_out,
+    int num_pos, int top_k, int vocab_size, int rank) {
+    std::vector<float> a_vec(rank), b_vec(rank), u_vec(rank);
+    std::vector<float> scores(top_k);
+    int32_t prev_id = *anchor_id_dev;
+    for (int t = 0; t < num_pos; ++t) {
+        cpu_load_cb_row(pred_cb_data, pred_is_q8, prev_id, vocab_size, rank, a_vec.data());
+        const half_t* ht = sel_h + static_cast<size_t>(t) * rank;
+        for (int r = 0; r < rank; ++r) u_vec[r] = a_vec[r] * ht[r].to_float();
+
+        float best_s = -1e30f;
+        int best_c = 0;
+        for (int c = 0; c < top_k; ++c) {
+            int32_t cand = topk_ids[t * top_k + c];
+            cpu_load_cb_row(succ_cb_data, succ_is_q8, cand, vocab_size, rank, b_vec.data());
+            float dot = 0.0f;
+            for (int r = 0; r < rank; ++r) dot += u_vec[r] * b_vec[r];
+            float s = topk_vals[t * top_k + c] + dot;
+            scores[c] = s;
+            if (s > best_s) { best_s = s; best_c = c; }
+        }
+        float sum_e = 0.0f;
+        for (int c = 0; c < top_k; ++c) sum_e += std::exp(scores[c] - best_s);
+        int32_t chosen = topk_ids[t * top_k + best_c];
+        draft_ids_out[t]   = chosen;
+        draft_confs_out[t] = (sum_e > 0.0f) ? (1.0f / sum_e) : 1.0f;
+        prev_id = chosen;
     }
 }
 

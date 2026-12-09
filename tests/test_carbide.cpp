@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -443,6 +444,230 @@ static void test_greedy_m4_vs_m5_parity() {
     std::cout << "[PASS] test_greedy_m4_vs_m5_parity (M=1 vs M=4 vs M=5 vs dynamic-conf exact match)\n";
 }
 
+static void test_dflash2_cpu_parity() {
+#ifndef CARBIDE_USE_SYCL
+    // These host-buffer checks exercise CPU reference kernels; SYCL variants require USM and a live queue.
+    ExecContext ctx;
+
+    // 1. GroupedDynamicCausalConv identity-at-zero-delta check
+    {
+        const int B = 4, H = 32, G_sz = 16, G = H / G_sz;
+        std::vector<half_t> x(B * H), y(B * H), proj(B * 4 * G, half_t::from_float(0.0f));
+        std::vector<float> res(B * H, 0.25f);
+        std::vector<float> base(4 * H, 0.0f);
+        for (int h = 0; h < H; ++h) {
+            base[0 * H + h] = 1.0f; // in tap 0 = 1
+            base[2 * H + h] = 1.0f; // out tap 0 = 1
+        }
+        for (int i = 0; i < B * H; ++i) {
+            x[i]   = half_t::from_float(0.1f * static_cast<float>((i % 13) - 6));
+        }
+        kernels::dflash2_grouped_dynamic_conv_prepare(ctx, x.data(), base.data(), proj.data(), y.data(), B, H, G_sz);
+        for (int i = 0; i < B * H; ++i) {
+            CHECK(std::fabs(y[i].to_float() - x[i].to_float()) < 1e-3f);
+        }
+        kernels::dflash2_grouped_dynamic_conv_finish(ctx, y.data(), base.data(), proj.data(), res.data(), B, H, G_sz);
+        for (int i = 0; i < B * H; ++i) {
+            CHECK(std::fabs(res[i] - (0.25f + x[i].to_float())) < 1e-2f);
+        }
+    }
+
+    // FP32 residual normalization must not overflow before RMS scaling.
+    {
+        const int H = 32;
+        std::vector<float> x(H);
+        std::vector<half_t> weight(H, half_t::from_float(1.0f));
+        std::vector<half_t> y(H);
+        double sq = 0.0;
+        for (int h = 0; h < H; ++h) {
+            x[h] = 1e6f * static_cast<float>((h % 7) - 3);
+            sq += static_cast<double>(x[h]) * x[h];
+        }
+        kernels::dflash2_rmsnorm_f32_to_f16(ctx, x.data(), weight.data(), y.data(), 1, H, 1e-6f);
+        const double rms = std::sqrt(sq / H + 1e-6);
+        for (int h = 0; h < H; ++h) {
+            CHECK(std::isfinite(y[h].to_float()));
+            CHECK(std::fabs(y[h].to_float() - static_cast<float>(x[h] / rms)) < 1e-2f);
+        }
+    }
+
+    // Causal block attention and exact sliding-window age bound.
+    {
+        const int B = 4, num_q_heads = 2, num_kv_heads = 1, head_dim = 8;
+        const int q_dim = num_q_heads * head_dim, kv_dim = num_kv_heads * head_dim;
+        const int sliding_window = 8;
+        std::vector<half_t> q(B * q_dim), k_blk(B * kv_dim), v_blk(B * kv_dim);
+        for (int t = 0; t < B; ++t) {
+            for (int d = 0; d < q_dim; ++d) q[t * q_dim + d] = half_t::from_float(0.2f + 0.01f * d);
+            for (int d = 0; d < kv_dim; ++d) {
+                k_blk[t * kv_dim + d] = half_t::from_float(0.04f * (t + 1) * (d + 1));
+                v_blk[t * kv_dim + d] = half_t::from_float(0.1f * (t + 1) + 0.001f * d);
+            }
+        }
+        auto run_attention = [&](bool causal, const std::vector<half_t>& key_block,
+                                 const std::vector<half_t>& value_block,
+                                 const std::vector<half_t>& key_cache,
+                                 const std::vector<half_t>& value_cache,
+                                 int ctx_pos, std::vector<half_t>& out) {
+            auto fresh_k = key_block;
+            kernels::dflash2_sliding_gqa_attention(
+                ctx, q.data(), fresh_k.data(), value_block.data(), nullptr, nullptr,
+                key_cache.data(), value_cache.data(), out.data(), B, ctx_pos, nullptr,
+                sliding_window, num_q_heads, num_kv_heads, head_dim, causal, 10000.0f, 1e-6f);
+        };
+
+        std::vector<half_t> key_cache(sliding_window * kv_dim, half_t::from_float(0.0f));
+        std::vector<half_t> value_cache(sliding_window * kv_dim, half_t::from_float(0.0f));
+        for (int pos = 0; pos < 3; ++pos) {
+            for (int d = 0; d < kv_dim; ++d) {
+                key_cache[pos * kv_dim + d] = half_t::from_float(0.05f * (pos + 1) * (d + 1));
+                value_cache[pos * kv_dim + d] = half_t::from_float(0.2f * (pos + 1) + 0.01f * d);
+            }
+        }
+        auto changed_k = k_blk;
+        auto changed_v = v_blk;
+        for (int t = 1; t < B; ++t) {
+            for (int d = 0; d < kv_dim; ++d) {
+                changed_k[t * kv_dim + d] = half_t::from_float(-0.8f * (t + 1) * (d + 1));
+                changed_v[t * kv_dim + d] = half_t::from_float(2.0f + 0.5f * t + 0.1f * d);
+            }
+        }
+        std::vector<half_t> causal_a(B * q_dim), causal_b(B * q_dim), noncausal_b(B * q_dim);
+        run_attention(true, k_blk, v_blk, key_cache, value_cache, 3, causal_a);
+        run_attention(true, changed_k, changed_v, key_cache, value_cache, 3, causal_b);
+        CHECK(std::memcmp(causal_a.data(), causal_b.data(), q_dim * sizeof(half_t)) == 0);
+        CHECK(std::memcmp(causal_a.data() + 3 * q_dim, causal_b.data() + 3 * q_dim,
+                          q_dim * sizeof(half_t)) != 0);
+        run_attention(false, changed_k, changed_v, key_cache, value_cache, 3, noncausal_b);
+        CHECK(std::memcmp(causal_a.data(), noncausal_b.data(), q_dim * sizeof(half_t)) != 0);
+
+        std::vector<half_t> full_k(sliding_window * kv_dim), full_v(sliding_window * kv_dim);
+        for (int pos = 0; pos < sliding_window; ++pos) {
+            for (int d = 0; d < kv_dim; ++d) {
+                full_k[pos * kv_dim + d] = half_t::from_float(0.03f * (pos + 1) * (d + 1));
+                full_v[pos * kv_dim + d] = half_t::from_float(0.1f * (pos + 1) + 0.01f * d);
+            }
+        }
+        auto oldest_k = full_k, oldest_v = full_v;
+        for (int d = 0; d < kv_dim; ++d) {
+            oldest_k[d] = half_t::from_float(100.0f + d);
+            oldest_v[d] = half_t::from_float(-100.0f - d);
+        }
+        std::vector<half_t> window_base(B * q_dim), window_oldest(B * q_dim), window_latest(B * q_dim);
+        run_attention(true, k_blk, v_blk, full_k, full_v, 8, window_base);
+        run_attention(true, k_blk, v_blk, oldest_k, oldest_v, 8, window_oldest);
+        CHECK(std::memcmp(window_base.data(), window_oldest.data(), B * q_dim * sizeof(half_t)) == 0);
+
+        auto latest_v = full_v;
+        for (int d = 0; d < kv_dim; ++d) latest_v[7 * kv_dim + d] = half_t::from_float(100.0f + d);
+        run_attention(true, k_blk, v_blk, full_k, latest_v, 8, window_latest);
+        CHECK(std::memcmp(window_base.data(), window_latest.data(), q_dim * sizeof(half_t)) != 0);
+    }
+
+
+    // 2. CandidateSelector exact path score & argmax check
+    {
+        const int M_draft = 2, top_k = 4, rank = 4, vocab = 8;
+        std::vector<int32_t> topk_ids = {1, 2, 3, 4,  5, 6, 7, 0};
+        std::vector<float>   topk_vals = {0.1f, 0.2f, 0.3f, 0.4f,  0.5f, 0.5f, 0.5f, 0.5f};
+        std::vector<half_t>  sel_h(M_draft * rank, half_t::from_float(1.0f));
+        std::vector<half_t>  pred_w(vocab * rank, half_t::from_float(0.0f));
+        std::vector<half_t>  succ_w(vocab * rank, half_t::from_float(0.0f));
+        // Anchor = 0 -> pred[0] = [1,1,1,1]; make succ[2] = [2,2,2,2] so step 0 picks token 2 (score 0.2 + 8 = 8.2)
+        // Then pred[2] = [1,1,1,1]; make succ[6] = [3,3,3,3] so step 1 picks token 6 (score 0.5 + 12 = 12.5)
+        for (int r = 0; r < rank; ++r) {
+            pred_w[0 * rank + r] = half_t::from_float(1.0f);
+            succ_w[2 * rank + r] = half_t::from_float(2.0f);
+            pred_w[2 * rank + r] = half_t::from_float(1.0f);
+            succ_w[6 * rank + r] = half_t::from_float(3.0f);
+        }
+        DFlash2Codebook pred_cb{false, vocab, rank, reinterpret_cast<const uint8_t*>(pred_w.data()), static_cast<size_t>(rank) * sizeof(half_t)};
+        DFlash2Codebook succ_cb{false, vocab, rank, reinterpret_cast<const uint8_t*>(succ_w.data()), static_cast<size_t>(rank) * sizeof(half_t)};
+        int32_t anchor = 0;
+        std::vector<int32_t> out_ids(M_draft, -1);
+        std::vector<float>   out_confs(M_draft, 0.0f);
+        kernels::dflash2_candidate_selector(
+            ctx, topk_ids.data(), topk_vals.data(), sel_h.data(),
+            pred_cb.data, pred_cb.is_q8_0, succ_cb.data, succ_cb.is_q8_0,
+            &anchor, out_ids.data(), out_confs.data(), M_draft, top_k, vocab, rank);
+        CHECK(out_ids[0] == 2);
+        CHECK(out_ids[1] == 6);
+        CHECK(out_confs[0] > 0.9f && out_confs[1] > 0.9f);
+    }
+#endif
+
+    // 3. End-to-end Qwen4-Hybrid + DFlash2 greedy, EVICT, forced-mismatch rollback, & prefix-cache exactness
+    auto cfg = QwenModelConfig::preset_tiny_test(QwenArch::QWEN4_HYBRID, QuantProfile::Q4_K_L);
+    cfg.mtp_depth = 3;
+    QwenEngine engine;
+    CHECK(engine.init_synthetic(cfg, 2026));
+    engine.init_synthetic_dflash2(777);
+    CHECK(engine.dflash2_enabled());
+
+    std::vector<int32_t> prompt = {1, 5, 9, 13, 17, 21, 25, 29};
+    GenerationStats st_m1, st_df, st_evict, st_mm;
+
+    auto out_m1 = engine.generate_with_stats(prompt, 12, SamplingConfig::greedy(), st_m1, 0);
+    engine.clear_prefix_cache();
+
+    auto out_df = engine.generate_with_stats(prompt, 12, SamplingConfig::greedy(), st_df, 3);
+    CHECK(out_df == out_m1);
+    CHECK(st_df.mtp_steps > 0);
+    CHECK(st_df.mtp_drafted > 0);
+
+    // Prefix cache hit with DFlash2SlidingKVCache restore
+    GenerationStats st_hit;
+    auto out_hit = engine.generate_with_stats(prompt, 12, SamplingConfig::greedy(), st_hit, 3);
+    CHECK(out_hit == out_m1);
+
+    // EVICT cost-aware trimming with DFlash2
+    engine.clear_prefix_cache();
+    engine.set_mtp_evict_alpha(1.25f);
+    auto out_evict = engine.generate_with_stats(prompt, 12, SamplingConfig::greedy(), st_evict, 3);
+    engine.set_mtp_evict_alpha(0.0f);
+    CHECK(out_evict == out_m1);
+
+    // Forced mismatch rollback parity
+    engine.clear_prefix_cache();
+    engine.set_force_mtp_mismatch(true);
+    auto out_mm = engine.generate_with_stats(prompt, 12, SamplingConfig::greedy(), st_mm, 3);
+    engine.set_force_mtp_mismatch(false);
+    CHECK(out_mm == out_m1);
+    CHECK(st_mm.mtp_accepted == 0);
+
+    // Vocab-trimmed draft lm_head view keeps greedy output exact (target verifies every token)
+    {
+        GenerationStats st_tr;
+        engine.clear_prefix_cache();
+        engine.set_dflash2_vocab_limit(32);
+        engine.init_synthetic_dflash2(777);
+        auto out_tr = engine.generate_with_stats(prompt, 12, SamplingConfig::greedy(), st_tr, 3);
+        CHECK(out_tr == out_m1);
+        CHECK(st_tr.mtp_steps > 0);
+        engine.set_dflash2_vocab_limit(0);
+        engine.init_synthetic_dflash2(777);
+    }
+
+    // --dflash-block truncation: a causal draft with a shorter block stays exact
+    {
+        QwenEngine e2;
+        e2.set_dflash2_block_override(3);
+        CHECK(e2.init_synthetic(cfg, 2026));
+        e2.init_synthetic_dflash2(777);
+        GenerationStats st_b3;
+        auto out_b3 = e2.generate_with_stats(prompt, 12, SamplingConfig::greedy(), st_b3, 3);
+        CHECK(out_b3 == out_m1);
+        CHECK(st_b3.mtp_steps > 0);
+        CHECK(st_b3.mtp_drafted <= 2 * st_b3.mtp_steps);
+    }
+
+#ifdef CARBIDE_USE_SYCL
+    std::cout << "[PASS] test_dflash2_b60_parity (synthetic DFlash2 greedy/EVICT/prefix/rollback exactness + vocab trim + block override)\n";
+#else
+    std::cout << "[PASS] test_dflash2_cpu_parity (FP32 residual/norm + causal/SWA attention + selector + greedy/EVICT/prefix/rollback exactness + vocab trim + block override)\n";
+#endif
+}
+
 int main() {
     test_fp16_and_fp8_roundtrip();
     test_lossless_q4k_q6k_q8_repack_exactness();
@@ -454,6 +679,7 @@ int main() {
     test_gpu_sampled_decode_determinism();
     test_diagnose_mode();
     test_greedy_m4_vs_m5_parity();
+    test_dflash2_cpu_parity();
     std::cout << "\nAll Carbide engine tests passed!\n";
     return 0;
 }

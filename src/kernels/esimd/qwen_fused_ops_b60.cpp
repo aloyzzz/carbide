@@ -1175,7 +1175,9 @@ void moe_grouped_batched_forward(
     half_t* hc_R_inout,
     const half_t* hc_inject,
     int hc_count,
-    int hc_inj_stride) {
+    int hc_inj_stride,
+    half_t* tap_out,
+    int tap_row_stride) {
 
     if (M <= 1 || num_experts > 1024 || !scratch.expert_counts || !scratch.inter_buf || !scratch.pair_out) {
         const int w_stride = table.shared_gated ? (top_k + 1) : top_k;
@@ -1309,7 +1311,8 @@ void moe_grouped_batched_forward(
         M, top_k, table.shared_bundled, table.shared_gated, H, add_residual,
         reinterpret_cast<sycl::half*>(hc_R_inout),
         reinterpret_cast<const sycl::half*>(hc_inject),
-        hc_count, hc_inj_stride);
+        hc_count, hc_inj_stride,
+        reinterpret_cast<sycl::half*>(tap_out), tap_row_stride);
 }
 
 void linear_hc_write_forward(
@@ -2154,11 +2157,10 @@ void linear_argmax_forward(
     const auto* Szp_h = reinterpret_cast<const sycl::half*>(W.szps);
     const auto* B_h   = reinterpret_cast<const sycl::half*>(W.bias);
 
-    if (W.format == QuantFormat::Q6_K_B60_VNNI2 && M >= 1 && M <= 6 && W.N >= 16384) {
+    if (W.format == QuantFormat::Q6_K_B60_VNNI2 && M >= 1 && M <= 8 && W.N >= 16384) {
         launch_qwen_q6k_decode_nosplit_batch_argmax_b60(
             q, A_h, W.data, W.data_hi, Sc_h, B_h,
-            M, W.N, W.K, vocab_size,
-            partial_vals, partial_idxs, out_ids,
+            M, W.N, W.K, vocab_size, partial_vals, partial_idxs, out_ids,
             partial_sums, out_max_prob);
         return;
     }
@@ -3167,6 +3169,584 @@ void qwen4_ple_postops(
             for (int r = 0; r < M; ++r) {
                 hs[hist_rows - M + r] = normed_buf[static_cast<size_t>(r) * hc_dim + ch];
             }
+        }
+    });
+}
+
+// ============================================================================
+// 16. DFlash2 Parallel Block-Diffusion Draft Kernels (B60 ESIMD/SYCL, Graph-Safe)
+// ============================================================================
+void dflash2_tap_hc_hidden(
+    ExecContext& ctx,
+    const half_t* src_R_or_x,
+    half_t*       df_taps,
+    int tap_slot, int num_taps, int M, int H, int hc) {
+    sycl::queue& q = *ctx.queue;
+    const auto* src_h = reinterpret_cast<const sycl::half*>(src_R_or_x);
+    auto*       dst_h = reinterpret_cast<sycl::half*>(df_taps);
+    const int chunks = H / 16;
+    const float inv_hc = (hc > 1) ? (1.0f / static_cast<float>(hc)) : 1.0f;
+    q.parallel_for(sycl::range<2>(static_cast<size_t>(M), static_cast<size_t>(chunks)),
+                   [=](sycl::item<2> idx) SYCL_ESIMD_KERNEL {
+        const int m = static_cast<int>(idx.get_id(0));
+        const int c = static_cast<int>(idx.get_id(1));
+        const int h = c * 16;
+        sycl::half* out_p = dst_h + (static_cast<size_t>(m) * num_taps + tap_slot) * H + h;
+        if (hc <= 1) {
+            simd<sycl::half, 16> v = block_load<sycl::half, 16>(src_h + static_cast<size_t>(m) * H + h);
+            block_store<sycl::half, 16>(out_p, v);
+        } else {
+            const sycl::half* r_m = src_h + static_cast<size_t>(m) * hc * H;
+            simd<float, 16> acc(0.0f);
+            for (int s = 0; s < hc; ++s) {
+                acc += simd<float, 16>(block_load<sycl::half, 16>(r_m + static_cast<size_t>(s) * H + h));
+            }
+            block_store<sycl::half, 16>(out_p, simd<sycl::half, 16>(acc * inv_hc));
+        }
+    });
+}
+
+void dflash2_grouped_dynamic_conv_prepare(
+    ExecContext& ctx,
+    const half_t* x_norm,
+    const float*  conv_base,
+    const half_t* conv_proj_out,
+    half_t*       y_out,
+    int B, int H, int group_size) {
+    sycl::queue& q = *ctx.queue;
+    const auto* x_h    = reinterpret_cast<const sycl::half*>(x_norm);
+    const auto* proj_h = reinterpret_cast<const sycl::half*>(conv_proj_out);
+    auto*       y_h    = reinterpret_cast<sycl::half*>(y_out);
+    const int G = H / group_size;
+    const int chunks = H / 16;
+    q.parallel_for(sycl::range<2>(static_cast<size_t>(B), static_cast<size_t>(chunks)),
+                   [=](sycl::item<2> idx) SYCL_ESIMD_KERNEL {
+        const int t = static_cast<int>(idx.get_id(0));
+        const int c = static_cast<int>(idx.get_id(1));
+        const int h = c * 16;
+        const int g = h / group_size;
+        const sycl::half* pt = proj_h + static_cast<size_t>(t) * 4 * G;
+        float d0 = static_cast<float>(pt[0 * G + g]);
+        float d1 = static_cast<float>(pt[1 * G + g]);
+        simd<float, 16> w0 = block_load<float, 16>(conv_base + 0 * H + h) + d0;
+        simd<float, 16> w1 = block_load<float, 16>(conv_base + 1 * H + h) + d1;
+        simd<float, 16> xc = block_load<sycl::half, 16>(x_h + static_cast<size_t>(t) * H + h);
+        simd<float, 16> res = w0 * xc;
+        if (t > 0) {
+            simd<float, 16> xp = block_load<sycl::half, 16>(x_h + static_cast<size_t>(t - 1) * H + h);
+            res += w1 * xp;
+        }
+        res = sycl::ext::intel::esimd::max(sycl::ext::intel::esimd::min(res, simd<float, 16>(65000.0f)), simd<float, 16>(-65000.0f));
+        block_store<sycl::half, 16>(y_h + static_cast<size_t>(t) * H + h, simd<sycl::half, 16>(res));
+    });
+}
+
+void dflash2_init_block_f32(
+    ExecContext& ctx,
+    const half_t* anchor_emb,
+    const half_t* mask_emb,
+    float*        x_f32_out,
+    int B, int H) {
+    sycl::queue& q = *ctx.queue;
+    const auto* a_h = reinterpret_cast<const sycl::half*>(anchor_emb);
+    const auto* m_h = reinterpret_cast<const sycl::half*>(mask_emb);
+    const int chunks = H / 16;
+    q.parallel_for(sycl::range<2>(static_cast<size_t>(B), static_cast<size_t>(chunks)),
+                   [=](sycl::item<2> idx) SYCL_ESIMD_KERNEL {
+        const int t = static_cast<int>(idx.get_id(0));
+        const int h = static_cast<int>(idx.get_id(1)) * 16;
+        const sycl::half* src = (t == 0) ? a_h : m_h;
+        simd<float, 16> v = block_load<sycl::half, 16>(src + h);
+        block_store<float, 16>(x_f32_out + static_cast<size_t>(t) * H + h, v);
+    });
+}
+
+void dflash2_rmsnorm_f32_to_f16(
+    ExecContext& ctx,
+    const float*  x_f32,
+    const half_t* weight,
+    half_t*       y_f16_out,
+    int M, int H, float eps) {
+    sycl::queue& q = *ctx.queue;
+    const auto* w_h = reinterpret_cast<const sycl::half*>(weight);
+    auto*       y_h = reinterpret_cast<sycl::half*>(y_f16_out);
+    constexpr int WG = 16;
+    sycl::nd_range<1> ndr(static_cast<size_t>(M) * WG, WG);
+    q.parallel_for(ndr, [=](sycl::nd_item<1> item) {
+        auto slm_sq = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[WG]>(item.get_group());
+        const int m   = static_cast<int>(item.get_group(0));
+        const int tid = static_cast<int>(item.get_local_id(0));
+        const float* xr = x_f32 + static_cast<size_t>(m) * H;
+        sycl::half*  yr = y_h   + static_cast<size_t>(m) * H;
+        float sq = 0.0f;
+        for (int h = tid; h < H; h += WG) {
+            float v = xr[h];
+            sq += v * v;
+        }
+        slm_sq[tid] = sq;
+        sycl::group_barrier(item.get_group());
+        float total_sq = 0.0f;
+        for (int i = 0; i < WG; ++i) total_sq += slm_sq[i];
+        float inv_rms = 1.0f / sycl::sqrt(total_sq / static_cast<float>(H) + eps);
+        for (int h = tid; h < H; h += WG) {
+            float out_v = xr[h] * inv_rms * static_cast<float>(w_h[h]);
+            yr[h] = static_cast<sycl::half>(out_v);
+        }
+    });
+}
+
+void dflash2_grouped_dynamic_conv_finish(
+    ExecContext& ctx,
+    const half_t* sub_out,
+    const float*  conv_base,
+    const half_t* conv_proj_out,
+    float*        x_res_inout,
+    int B, int H, int group_size) {
+    sycl::queue& q = *ctx.queue;
+    const auto* s_h    = reinterpret_cast<const sycl::half*>(sub_out);
+    const auto* proj_h = reinterpret_cast<const sycl::half*>(conv_proj_out);
+    const int G = H / group_size;
+    const int chunks = H / 16;
+    q.parallel_for(sycl::range<2>(static_cast<size_t>(B), static_cast<size_t>(chunks)),
+                   [=](sycl::item<2> idx) SYCL_ESIMD_KERNEL {
+        const int t = static_cast<int>(idx.get_id(0));
+        const int c = static_cast<int>(idx.get_id(1));
+        const int h = c * 16;
+        const int g = h / group_size;
+        const sycl::half* pt = proj_h + static_cast<size_t>(t) * 4 * G;
+        float d0 = static_cast<float>(pt[2 * G + g]);
+        float d1 = static_cast<float>(pt[3 * G + g]);
+        simd<float, 16> w0 = block_load<float, 16>(conv_base + 2 * H + h) + d0;
+        simd<float, 16> w1 = block_load<float, 16>(conv_base + 3 * H + h) + d1;
+        simd<float, 16> sc = block_load<sycl::half, 16>(s_h + static_cast<size_t>(t) * H + h);
+        simd<float, 16> rv = block_load<float, 16>(x_res_inout + static_cast<size_t>(t) * H + h);
+        simd<float, 16> res = rv + w0 * sc;
+        if (t > 0) {
+            simd<float, 16> sp = block_load<sycl::half, 16>(s_h + static_cast<size_t>(t - 1) * H + h);
+            res += w1 * sp;
+        }
+        block_store<float, 16>(x_res_inout + static_cast<size_t>(t) * H + h, res);
+    });
+}
+
+void dflash2_kv_append_and_rope(
+    ExecContext& ctx,
+    const half_t* k_in,
+    const half_t* v_in,
+    const half_t* k_norm_w,
+    half_t*       k_cache_layer,
+    half_t*       v_cache_layer,
+    int M, int start_pos, const int32_t* dev_start_pos,
+    int sliding_window, int num_kv_heads, int head_dim,
+    float rope_theta, float eps) {
+    sycl::queue& q = *ctx.queue;
+    const auto* k_h  = reinterpret_cast<const sycl::half*>(k_in);
+    const auto* v_h  = reinterpret_cast<const sycl::half*>(v_in);
+    const auto* kn_h = reinterpret_cast<const sycl::half*>(k_norm_w);
+    auto*       kc_h = reinterpret_cast<sycl::half*>(k_cache_layer);
+    auto*       vc_h = reinterpret_cast<sycl::half*>(v_cache_layer);
+    const int kv_dim = num_kv_heads * head_dim;
+    const int half_d = head_dim / 2;
+
+    q.parallel_for(sycl::range<2>(static_cast<size_t>(M), static_cast<size_t>(num_kv_heads)),
+                   [=](sycl::item<2> idx) {
+        const int m  = static_cast<int>(idx.get_id(0));
+        const int kh = static_cast<int>(idx.get_id(1));
+        const int base_pos = dev_start_pos ? *dev_start_pos : start_pos;
+        const int pos  = base_pos + m;
+        const int slot = pos % sliding_window;
+        const sycl::half* ks = k_h + static_cast<size_t>(m) * kv_dim + kh * head_dim;
+        const sycl::half* vs = v_h + static_cast<size_t>(m) * kv_dim + kh * head_dim;
+        sycl::half* kd = kc_h + static_cast<size_t>(slot) * kv_dim + kh * head_dim;
+        sycl::half* vd = vc_h + static_cast<size_t>(slot) * kv_dim + kh * head_dim;
+
+        float tmp[256];
+        float sq = 0.0f;
+        for (int d = 0; d < head_dim; ++d) {
+            float val = static_cast<float>(ks[d]);
+            tmp[d] = val;
+            sq += val * val;
+            vd[d] = vs[d];
+        }
+        if (kn_h != nullptr) {
+            float inv_rms = 1.0f / sycl::sqrt(sq / static_cast<float>(head_dim) + eps);
+            for (int d = 0; d < head_dim; ++d) tmp[d] = tmp[d] * inv_rms * static_cast<float>(kn_h[d]);
+        }
+        for (int d = 0; d < half_d; ++d) {
+            float freq = 1.0f / sycl::pow(rope_theta, static_cast<float>(2 * d) / static_cast<float>(head_dim));
+            float ang  = static_cast<float>(pos) * freq;
+            float cv = sycl::cos(ang), sv = sycl::sin(ang);
+            float x0 = tmp[d], x1 = tmp[d + half_d];
+            kd[d]          = static_cast<sycl::half>(x0 * cv - x1 * sv);
+            kd[d + half_d] = static_cast<sycl::half>(x0 * sv + x1 * cv);
+        }
+    });
+}
+
+void dflash2_sliding_gqa_attention(
+    ExecContext& ctx,
+    const half_t* q_in,
+    const half_t* k_blk,
+    const half_t* v_blk,
+    const half_t* q_norm_w,
+    const half_t* k_norm_w,
+    const half_t* k_cache_layer,
+    const half_t* v_cache_layer,
+    half_t*       attn_out,
+    int B, int ctx_pos, const int32_t* dev_ctx_pos,
+    int sliding_window, int num_q_heads, int num_kv_heads, int head_dim,
+    bool causal, float rope_theta, float eps) {
+    sycl::queue& q = *ctx.queue;
+    const auto* q_h  = reinterpret_cast<const sycl::half*>(q_in);
+    auto*       kb_h = const_cast<sycl::half*>(reinterpret_cast<const sycl::half*>(k_blk));
+    const auto* vb_h = reinterpret_cast<const sycl::half*>(v_blk);
+    const auto* qn_h = reinterpret_cast<const sycl::half*>(q_norm_w);
+    const auto* kn_h = reinterpret_cast<const sycl::half*>(k_norm_w);
+    const auto* kc_h = reinterpret_cast<const sycl::half*>(k_cache_layer);
+    const auto* vc_h = reinterpret_cast<const sycl::half*>(v_cache_layer);
+    auto*       o_h  = reinterpret_cast<sycl::half*>(attn_out);
+    const int q_dim  = num_q_heads  * head_dim;
+    const int kv_dim = num_kv_heads * head_dim;
+    const int gqa_ratio = num_q_heads / num_kv_heads;
+    const int half_d = head_dim / 2;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    // 1. In-place QK-norm + RoPE on ephemeral block K [B, kv_dim]
+    q.parallel_for(sycl::range<2>(static_cast<size_t>(B), static_cast<size_t>(num_kv_heads)),
+                   [=](sycl::item<2> idx) {
+        const int t  = static_cast<int>(idx.get_id(0));
+        const int kh = static_cast<int>(idx.get_id(1));
+        const int c_pos = dev_ctx_pos ? *dev_ctx_pos : ctx_pos;
+        const int pos   = c_pos + t;
+        sycl::half* kp  = kb_h + static_cast<size_t>(t) * kv_dim + kh * head_dim;
+        float tmp[256];
+        float sq = 0.0f;
+        for (int d = 0; d < head_dim; ++d) {
+            float val = static_cast<float>(kp[d]);
+            tmp[d] = val;
+            sq += val * val;
+        }
+        if (kn_h != nullptr) {
+            float inv_rms = 1.0f / sycl::sqrt(sq / static_cast<float>(head_dim) + eps);
+            for (int d = 0; d < head_dim; ++d) tmp[d] = tmp[d] * inv_rms * static_cast<float>(kn_h[d]);
+        }
+        for (int d = 0; d < half_d; ++d) {
+            float freq = 1.0f / sycl::pow(rope_theta, static_cast<float>(2 * d) / static_cast<float>(head_dim));
+            float ang  = static_cast<float>(pos) * freq;
+            float cv = sycl::cos(ang), sv = sycl::sin(ang);
+            float x0 = tmp[d], x1 = tmp[d + half_d];
+            kp[d]          = static_cast<sycl::half>(x0 * cv - x1 * sv);
+            kp[d + half_d] = static_cast<sycl::half>(x0 * sv + x1 * cv);
+        }
+    });
+
+    // 2. Online-softmax FlashAttention over [sliding_window ring KV || ephemeral block KV]
+    //    For D=128, simd<float, 128> = 8 GRFs -> zero spills, 128 threads (B=8 x H_q=16) on 160 XVEs!
+    if (head_dim == 128) {
+        const float neg_log_theta_over_d = -std::log(rope_theta) / 128.0f;
+        const size_t total_threads = static_cast<size_t>(B) * static_cast<size_t>(num_q_heads);
+        q.parallel_for(sycl::range<1>(total_threads),
+                       [=](sycl::item<1> idx) SYCL_ESIMD_KERNEL {
+            const int gid = static_cast<int>(idx.get_id(0));
+            const int t   = gid / num_q_heads;
+            const int qh  = gid % num_q_heads;
+            const int kh  = qh / gqa_ratio;
+            const int c_pos     = dev_ctx_pos ? *dev_ctx_pos : ctx_pos;
+            const int ctx_len   = (c_pos > 0 && sliding_window - 1 - t > 0)
+                ? ((c_pos < sliding_window - 1 - t) ? c_pos : sliding_window - 1 - t) : 0;
+            const int ctx_start = c_pos - ctx_len;
+            const int n_blk     = causal ? t + 1 : B;
+            const int pos       = c_pos + t;
+            const sycl::half* qp = q_h + static_cast<size_t>(t) * q_dim + qh * 128;
+            simd<float, 64> q0 = block_load<sycl::half, 64>(qp);
+            simd<float, 64> q1 = block_load<sycl::half, 64>(qp + 64);
+            if (qn_h != nullptr) {
+                float sq = sycl::ext::intel::esimd::reduce<float>(q0 * q0 + q1 * q1, std::plus<>{});
+                float inv_rms = 1.0f / sycl::ext::intel::esimd::sqrt(sq / 128.0f + eps);
+                simd<float, 64> qw0 = block_load<sycl::half, 64>(qn_h);
+                simd<float, 64> qw1 = block_load<sycl::half, 64>(qn_h + 64);
+                q0 = q0 * inv_rms * qw0;
+                q1 = q1 * inv_rms * qw1;
+            }
+            // NeoX RoPE on q0[0..63] / q1[0..63] in 32-wide ESIMD math chunks
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const int off = c * 32;
+                simd<float, 32> a0 = q0.select<32, 1>(off);
+                simd<float, 32> a1 = q1.select<32, 1>(off);
+                simd<float, 32> d_idx(static_cast<float>(2 * off), 2.0f);
+                simd<float, 32> freq = sycl::ext::intel::esimd::exp(d_idx * neg_log_theta_over_d);
+                simd<float, 32> ang  = freq * static_cast<float>(pos);
+                simd<float, 32> cv   = sycl::ext::intel::esimd::cos(ang);
+                simd<float, 32> sv   = sycl::ext::intel::esimd::sin(ang);
+                q0.select<32, 1>(off) = a0 * cv - a1 * sv;
+                q1.select<32, 1>(off) = a0 * sv + a1 * cv;
+            }
+
+            float m_val = -1e30f;
+            float l_val = 0.0f;
+            simd<float, 64> o0(0.0f);
+            simd<float, 64> o1(0.0f);
+
+            const int total_keys = ctx_len + n_blk;
+            for (int i = 0; i < total_keys; ++i) {
+                const sycl::half* kp;
+                const sycl::half* vp;
+                if (i < ctx_len) {
+                    int slot = (ctx_start + i) % sliding_window;
+                    kp = kc_h + static_cast<size_t>(slot) * kv_dim + kh * 128;
+                    vp = vc_h + static_cast<size_t>(slot) * kv_dim + kh * 128;
+                } else {
+                    int bt = i - ctx_len;
+                    kp = kb_h + static_cast<size_t>(bt) * kv_dim + kh * 128;
+                    vp = vb_h + static_cast<size_t>(bt) * kv_dim + kh * 128;
+                }
+                simd<float, 64> k0 = block_load<sycl::half, 64>(kp);
+                simd<float, 64> k1 = block_load<sycl::half, 64>(kp + 64);
+                float score = sycl::ext::intel::esimd::reduce<float>(q0 * k0 + q1 * k1, std::plus<>{}) * scale;
+                float m_new = (score > m_val) ? score : m_val;
+                float alpha = sycl::ext::intel::esimd::exp(m_val - m_new);
+                float p     = sycl::ext::intel::esimd::exp(score - m_new);
+                l_val = l_val * alpha + p;
+                simd<float, 64> v0 = block_load<sycl::half, 64>(vp);
+                simd<float, 64> v1 = block_load<sycl::half, 64>(vp + 64);
+                o0 = o0 * alpha + v0 * p;
+                o1 = o1 * alpha + v1 * p;
+                m_val = m_new;
+            }
+            float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+            sycl::half* op = o_h + static_cast<size_t>(t) * q_dim + qh * 128;
+            block_store<sycl::half, 64>(op,      simd<sycl::half, 64>(o0 * inv_l));
+            block_store<sycl::half, 64>(op + 64, simd<sycl::half, 64>(o1 * inv_l));
+        });
+    } else {
+        q.parallel_for(sycl::range<2>(static_cast<size_t>(B), static_cast<size_t>(num_q_heads)),
+                       [=](sycl::item<2> idx) {
+            const int t  = static_cast<int>(idx.get_id(0));
+            const int qh = static_cast<int>(idx.get_id(1));
+            const int kh = qh / gqa_ratio;
+            const int c_pos     = dev_ctx_pos ? *dev_ctx_pos : ctx_pos;
+            const int ctx_len   = (c_pos > 0 && sliding_window - 1 - t > 0)
+                ? ((c_pos < sliding_window - 1 - t) ? c_pos : sliding_window - 1 - t) : 0;
+            const int ctx_start = c_pos - ctx_len;
+            const int n_blk     = causal ? t + 1 : B;
+            const int pos       = c_pos + t;
+            float qv[256], oa[256];
+            float sq = 0.0f;
+            for (int d = 0; d < head_dim; ++d) {
+                float val = static_cast<float>(q_h[static_cast<size_t>(t) * q_dim + qh * head_dim + d]);
+                qv[d] = val; oa[d] = 0.0f; sq += val * val;
+            }
+            if (qn_h != nullptr) {
+                float inv_rms = 1.0f / sycl::sqrt(sq / static_cast<float>(head_dim) + eps);
+                for (int d = 0; d < head_dim; ++d) qv[d] = qv[d] * inv_rms * static_cast<float>(qn_h[d]);
+            }
+            for (int d = 0; d < half_d; ++d) {
+                float freq = 1.0f / sycl::pow(rope_theta, static_cast<float>(2 * d) / static_cast<float>(head_dim));
+                float ang  = static_cast<float>(pos) * freq;
+                float cv = sycl::cos(ang), sv = sycl::sin(ang);
+                float x0 = qv[d], x1 = qv[d + half_d];
+                qv[d]          = x0 * cv - x1 * sv;
+                qv[d + half_d] = x0 * sv + x1 * cv;
+            }
+            float m_val = -1e30f, l_val = 0.0f;
+            const int total_keys = ctx_len + n_blk;
+            for (int i = 0; i < total_keys; ++i) {
+                const sycl::half* kp = (i < ctx_len)
+                    ? (kc_h + static_cast<size_t>((ctx_start + i) % sliding_window) * kv_dim + kh * head_dim)
+                    : (kb_h + static_cast<size_t>(i - ctx_len) * kv_dim + kh * head_dim);
+                const sycl::half* vp = (i < ctx_len)
+                    ? (vc_h + static_cast<size_t>((ctx_start + i) % sliding_window) * kv_dim + kh * head_dim)
+                    : (vb_h + static_cast<size_t>(i - ctx_len) * kv_dim + kh * head_dim);
+                float dot = 0.0f;
+                for (int d = 0; d < head_dim; ++d) dot += qv[d] * static_cast<float>(kp[d]);
+                float score = dot * scale;
+                float m_new = (score > m_val) ? score : m_val;
+                float alpha = sycl::exp(m_val - m_new);
+                float p     = sycl::exp(score - m_new);
+                l_val = l_val * alpha + p;
+                for (int d = 0; d < head_dim; ++d) oa[d] = oa[d] * alpha + static_cast<float>(vp[d]) * p;
+                m_val = m_new;
+            }
+            float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+            sycl::half* dst = o_h + static_cast<size_t>(t) * q_dim + qh * head_dim;
+            for (int d = 0; d < head_dim; ++d) dst[d] = static_cast<sycl::half>(oa[d] * inv_l);
+        });
+    }
+}
+
+void dflash2_lm_head_topk(
+    ExecContext& ctx,
+    const half_t* x_norm,
+    const PackedWeightMatrix& lm_head,
+    half_t*       logits_scratch,
+    float*        partial_vals,
+    int32_t*      partial_idxs,
+    int32_t*      topk_ids_out,
+    float*        topk_vals_out,
+    int M, int vocab_size, int top_k) {
+    sycl::queue& q = *ctx.queue;
+    if (lm_head.format == QuantFormat::Q6_K_B60_VNNI2 && lm_head.N >= 16384 && M <= 8 && top_k == 16) {
+        launch_qwen_q6k_decode_nosplit_batch_topk16_b60(
+            q, reinterpret_cast<const sycl::half*>(x_norm), lm_head.data, lm_head.data_hi,
+            reinterpret_cast<const sycl::half*>(lm_head.scales),
+            reinterpret_cast<const sycl::half*>(lm_head.bias),
+            M, lm_head.N, lm_head.K, vocab_size, partial_vals, partial_idxs, topk_ids_out, topk_vals_out);
+        return;
+    }
+
+    linear_forward(ctx, x_norm, lm_head, nullptr, logits_scratch, M);
+
+    // Parallel SLM Top-K selection per token (WG=64 threads per token -> 64*7=448 threads, graph-safe!)
+    const auto* lg_h = reinterpret_cast<const sycl::half*>(logits_scratch);
+    constexpr int WG = 64;
+    sycl::nd_range<1> ndr(static_cast<size_t>(M) * WG, WG);
+    q.parallel_for(ndr, [=](sycl::nd_item<1> item) {
+        auto slm_vals = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[WG * 16]>(item.get_group());
+        auto slm_idxs = *sycl::ext::oneapi::group_local_memory_for_overwrite<int32_t[WG * 16]>(item.get_group());
+        const int m   = static_cast<int>(item.get_group(0));
+        const int tid = static_cast<int>(item.get_local_id(0));
+        const sycl::half* row = lg_h + static_cast<size_t>(m) * vocab_size;
+        const int eff_k = (top_k <= 16) ? top_k : 16;
+
+        float   lv[16];
+        int32_t li[16];
+        for (int k = 0; k < eff_k; ++k) { lv[k] = -1e30f; li[k] = 0; }
+        for (int v = tid; v < vocab_size; v += WG) {
+            float val = static_cast<float>(row[v]);
+            if (val > lv[eff_k - 1]) {
+                lv[eff_k - 1] = val;
+                li[eff_k - 1] = v;
+                for (int j = eff_k - 1; j > 0 && lv[j] > lv[j - 1]; --j) {
+                    float tv = lv[j]; lv[j] = lv[j - 1]; lv[j - 1] = tv;
+                    int32_t ti = li[j]; li[j] = li[j - 1]; li[j - 1] = ti;
+                }
+            }
+        }
+        for (int k = 0; k < eff_k; ++k) {
+            slm_vals[tid * 16 + k] = lv[k];
+            slm_idxs[tid * 16 + k] = li[k];
+        }
+        sycl::group_barrier(item.get_group());
+
+        if (tid == 0) {
+            float   gv[16];
+            int32_t gi[16];
+            for (int k = 0; k < eff_k; ++k) { gv[k] = -1e30f; gi[k] = 0; }
+            for (int t = 0; t < WG; ++t) {
+                for (int k = 0; k < eff_k; ++k) {
+                    float val = slm_vals[t * 16 + k];
+                    int32_t id = slm_idxs[t * 16 + k];
+                    if (val > gv[eff_k - 1]) {
+                        gv[eff_k - 1] = val;
+                        gi[eff_k - 1] = id;
+                        for (int j = eff_k - 1; j > 0 && gv[j] > gv[j - 1]; --j) {
+                            float tv = gv[j]; gv[j] = gv[j - 1]; gv[j - 1] = tv;
+                            int32_t ti = gi[j]; gi[j] = gi[j - 1]; gi[j - 1] = ti;
+                        }
+                    } else {
+                        break; // thread t's list is sorted descending
+                    }
+                }
+            }
+            for (int k = 0; k < eff_k; ++k) {
+                topk_vals_out[m * top_k + k] = gv[k];
+                topk_ids_out [m * top_k + k] = gi[k];
+            }
+        }
+    });
+}
+
+void dflash2_candidate_selector(
+    ExecContext& ctx,
+    const int32_t* topk_ids,
+    const float*   topk_vals,
+    const half_t*  sel_h,
+    const uint8_t* pred_cb_data,
+    bool           pred_is_q8,
+    const uint8_t* succ_cb_data,
+    bool           succ_is_q8,
+    const int32_t* anchor_id_dev,
+    int32_t*       draft_ids_out,
+    float*         draft_confs_out,
+    int num_pos, int top_k, int vocab_size, int rank) {
+    sycl::queue& q = *ctx.queue;
+    const auto* h_h = reinterpret_cast<const sycl::half*>(sel_h);
+    constexpr int WG = 16; // 1 thread per candidate (top_k <= 16)
+    sycl::nd_range<1> ndr(WG, WG);
+
+    q.parallel_for(ndr, [=](sycl::nd_item<1> item) {
+        auto slm_u      = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[256]>(item.get_group());
+        auto slm_scores = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16]>(item.get_group());
+        auto slm_prev   = *sycl::ext::oneapi::group_local_memory_for_overwrite<int32_t[1]>(item.get_group());
+        const int tid = static_cast<int>(item.get_local_id(0));
+        const int eff_rank = (rank <= 256) ? rank : 256;
+        const int nb = eff_rank / 32;
+
+        if (tid == 0) slm_prev[0] = anchor_id_dev[0];
+        sycl::group_barrier(item.get_group());
+
+        for (int t = 0; t < num_pos; ++t) {
+            int32_t prev_id = sycl::clamp(slm_prev[0], 0, vocab_size - 1);
+            const sycl::half* ht = h_h + static_cast<size_t>(t) * rank;
+
+            // Load pred_cb[prev_id] * sel_h[t] into SLM u[0..rank-1] cooperatively across 16 threads
+            if (pred_is_q8) {
+                const uint8_t* prow = pred_cb_data + static_cast<size_t>(prev_id) * nb * 34;
+                for (int r = tid; r < eff_rank; r += WG) {
+                    int b = r >> 5;
+                    int j = r & 31;
+                    uint16_t d_bits = static_cast<uint16_t>(prow[b * 34]) | (static_cast<uint16_t>(prow[b * 34 + 1]) << 8);
+                    sycl::half dh = sycl::bit_cast<sycl::half>(d_bits);
+                    int8_t qv = static_cast<int8_t>(prow[b * 34 + 2 + j]);
+                    slm_u[r] = static_cast<float>(dh) * static_cast<float>(qv) * static_cast<float>(ht[r]);
+                }
+            } else {
+                const auto* prow = reinterpret_cast<const sycl::half*>(pred_cb_data) + static_cast<size_t>(prev_id) * rank;
+                for (int r = tid; r < eff_rank; r += WG) {
+                    slm_u[r] = static_cast<float>(prow[r]) * static_cast<float>(ht[r]);
+                }
+            }
+            sycl::group_barrier(item.get_group());
+
+            // Each thread c computes score[c] = topk_vals[t, c] + dot(u, succ_cb[cand_c])
+            float my_score = -1e30f;
+            if (tid < top_k) {
+                int32_t cand = sycl::clamp(topk_ids[t * top_k + tid], 0, vocab_size - 1);
+                float dot = 0.0f;
+                if (succ_is_q8) {
+                    const uint8_t* srow = succ_cb_data + static_cast<size_t>(cand) * nb * 34;
+                    for (int b = 0; b < nb; ++b) {
+                        uint16_t d_bits = static_cast<uint16_t>(srow[b * 34]) | (static_cast<uint16_t>(srow[b * 34 + 1]) << 8);
+                        float d = static_cast<float>(sycl::bit_cast<sycl::half>(d_bits));
+                        const int8_t* qs = reinterpret_cast<const int8_t*>(srow + b * 34 + 2);
+                        float bsum = 0.0f;
+                        for (int j = 0; j < 32; ++j) bsum += slm_u[b * 32 + j] * static_cast<float>(qs[j]);
+                        dot += d * bsum;
+                    }
+                } else {
+                    const auto* srow = reinterpret_cast<const sycl::half*>(succ_cb_data) + static_cast<size_t>(cand) * rank;
+                    for (int r = 0; r < eff_rank; ++r) dot += slm_u[r] * static_cast<float>(srow[r]);
+                }
+                my_score = topk_vals[t * top_k + tid] + dot;
+            }
+            slm_scores[tid] = my_score;
+            sycl::group_barrier(item.get_group());
+
+            if (tid == 0) {
+                float best_s = -1e30f;
+                int best_c = 0;
+                for (int c = 0; c < top_k; ++c) {
+                    if (slm_scores[c] > best_s) { best_s = slm_scores[c]; best_c = c; }
+                }
+                float sum_e = 0.0f;
+                for (int c = 0; c < top_k; ++c) sum_e += sycl::exp(slm_scores[c] - best_s);
+                int32_t chosen = topk_ids[t * top_k + best_c];
+                draft_ids_out[t]   = chosen;
+                draft_confs_out[t] = (sum_e > 0.0f) ? (1.0f / sum_e) : 1.0f;
+                slm_prev[0]        = chosen;
+            }
+            sycl::group_barrier(item.get_group());
         }
     });
 }

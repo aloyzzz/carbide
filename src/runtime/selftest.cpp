@@ -58,9 +58,9 @@ SelfTestReport run_startup_selftest(ExecContext& ctx) {
 
     StaticArena arena;
 #ifdef CARBIDE_USE_SYCL
-    arena.init_device(*ctx.queue, 48ULL * 1024ULL * 1024ULL);
+    arena.init_device(*ctx.queue, 96ULL * 1024ULL * 1024ULL);
 #else
-    arena.init_host(48ULL * 1024ULL * 1024ULL);
+    arena.init_host(96ULL * 1024ULL * 1024ULL);
 #endif
 
     // Pre-allocate W4A8 scratch in arena for zero-alloc linear_forward
@@ -396,6 +396,131 @@ SelfTestReport run_startup_selftest(ExecContext& ctx) {
             report.all_passed &= res.passed;
             report.checks.push_back(res);
         }
+
+        // DFlash2 tap fused into the HC reduce epilogue must be bit-identical to the standalone tap kernel
+        {
+            const int tm = 8, hc = 4;
+            std::vector<half_t> r_host(static_cast<size_t>(tm) * hc * H_m), inj_host(static_cast<size_t>(tm) * hc);
+            for (auto& v : r_host)   v = half_t::from_float(dist(rng) * 0.3f);
+            for (auto& v : inj_host) v = half_t::from_float(dist(rng));
+            half_t* r_dev    = arena.alloc<half_t>(r_host.size());
+            half_t* inj_dev  = arena.alloc<half_t>(inj_host.size());
+            half_t* tap_f    = arena.alloc<half_t>(static_cast<size_t>(tm) * H_m);
+            half_t* tap_s    = arena.alloc<half_t>(static_cast<size_t>(tm) * H_m);
+            arena.copy_from_host(r_dev, r_host.data(), r_host.size() * sizeof(half_t));
+            arena.copy_from_host(inj_dev, inj_host.data(), inj_host.size() * sizeof(half_t));
+            kernels::moe_grouped_batched_forward(
+                ctx, x_dev, tbl, ids_dev, wts_dev, mbs, res_dev, tm, E, K_top, H_m, N_ff, false,
+                r_dev, inj_dev, hc, hc, tap_f, H_m);
+            kernels::dflash2_tap_hc_hidden(ctx, r_dev, tap_s, 0, 1, tm, H_m, hc);
+            ctx.sync();
+            std::vector<half_t> a(static_cast<size_t>(tm) * H_m), b(a.size());
+            arena.copy_to_host(a.data(), tap_f, a.size() * sizeof(half_t));
+            arena.copy_to_host(b.data(), tap_s, b.size() * sizeof(half_t));
+            KernelCheckResult res{"DFlash2 Fused HC Tap (M=8, hc=4)", false, 0.0, 1.0};
+            for (size_t i = 0; i < a.size(); ++i) {
+                res.max_abs_err = std::max(res.max_abs_err, static_cast<double>(std::fabs(a[i].to_float() - b[i].to_float())));
+            }
+            res.passed = (std::memcmp(a.data(), b.data(), a.size() * sizeof(half_t)) == 0);
+            report.all_passed &= res.passed;
+            report.checks.push_back(res);
+        }
+    }
+
+    // Fused Q6_K M=8 draft top-16 and M=8 verify argmax.
+    {
+        const int N_head = 16384, K_head = 512, M_head = 8, top_k = 16;
+        const int nb = K_head / 256;
+        std::vector<BlockQ6K> blocks(static_cast<size_t>(N_head) * nb);
+        std::vector<float> deq_w(static_cast<size_t>(N_head) * K_head);
+        std::vector<float> row(K_head);
+        for (int n = 0; n < N_head; ++n) {
+            for (float& v : row) v = dist(rng) * 0.25f;
+            quantize_row_q6_k(row.data(), blocks.data() + static_cast<size_t>(n) * nb, K_head);
+            dequantize_row_q6_k(blocks.data() + static_cast<size_t>(n) * nb,
+                                deq_w.data() + static_cast<size_t>(n) * K_head, K_head);
+        }
+        auto packed = repack_q6_k_to_b60_vnni2(blocks.data(), N_head, K_head, "test_q6k_topk16");
+        auto view = packed.upload_to_arena(arena);
+        const int num_wgs = ((N_head + 15) / 16 + 15) / 16;
+        const size_t partial_elems = static_cast<size_t>(M_head) * num_wgs * 16;
+        float* pv = arena.alloc<float>(partial_elems);
+        int32_t* pi = arena.alloc<int32_t>(partial_elems);
+        half_t* logits = arena.alloc<half_t>(static_cast<size_t>(M_head) * N_head);
+        int32_t* top_ids = arena.alloc<int32_t>(static_cast<size_t>(M_head) * top_k);
+        float* top_vals = arena.alloc<float>(static_cast<size_t>(M_head) * top_k);
+        std::vector<float> ref(static_cast<size_t>(M_head) * N_head, 0.0f);
+        for (int m = 0; m < M_head; ++m) {
+            for (int n = 0; n < N_head; ++n) {
+                float acc = 0.0f;
+                for (int k = 0; k < K_head; ++k) {
+                    acc += A_h[static_cast<size_t>(m) * K_head + k].to_float() *
+                           deq_w[static_cast<size_t>(n) * K_head + k];
+                }
+                ref[static_cast<size_t>(m) * N_head + n] = acc;
+            }
+        }
+
+        kernels::dflash2_lm_head_topk(
+            ctx, A_dev, view, logits, pv, pi, top_ids, top_vals, M_head, N_head, top_k);
+        std::vector<int32_t> got_ids(static_cast<size_t>(M_head) * top_k);
+        std::vector<float> got_vals(static_cast<size_t>(M_head) * top_k);
+        arena.copy_to_host(got_ids.data(), top_ids, got_ids.size() * sizeof(int32_t));
+        arena.copy_to_host(got_vals.data(), top_vals, got_vals.size() * sizeof(float));
+
+        KernelCheckResult topk_res{"Q6_K Fused Top-16 (M=8, N=16384)", true, 0.0, 0.0};
+        topk_res.cosine_sim = 1.0;
+        for (int m = 0; m < M_head; ++m) {
+            std::vector<float> sorted(ref.begin() + static_cast<size_t>(m) * N_head,
+                                      ref.begin() + static_cast<size_t>(m + 1) * N_head);
+            std::sort(sorted.begin(), sorted.end(), [](float a, float b) { return a > b; });
+            const float cutoff = sorted[top_k - 1];
+            double dot = 0.0, norm_ref = 0.0, norm_got = 0.0;
+            for (int k = 0; k < top_k; ++k) {
+                const size_t out_idx = static_cast<size_t>(m) * top_k + k;
+                const int32_t id = got_ids[out_idx];
+                if (id < 0 || id >= N_head) {
+                    topk_res.passed = false;
+                    continue;
+                }
+                const float expected = ref[static_cast<size_t>(m) * N_head + id];
+                if (expected < cutoff - 0.05f) topk_res.passed = false;
+                const double actual = got_vals[out_idx];
+                dot += actual * expected;
+                norm_ref += expected * expected;
+                norm_got += actual * actual;
+                topk_res.max_abs_err = std::max(topk_res.max_abs_err, std::fabs(actual - expected));
+            }
+            const double cosine = (norm_ref > 0.0 && norm_got > 0.0)
+                ? dot / (std::sqrt(norm_ref) * std::sqrt(norm_got)) : 0.0;
+            topk_res.cosine_sim = std::min(topk_res.cosine_sim, cosine);
+            if (cosine < 0.9995) topk_res.passed = false;
+        }
+        report.all_passed &= topk_res.passed;
+        report.checks.push_back(topk_res);
+        int32_t* argmax_ids = arena.alloc<int32_t>(M_head);
+        kernels::linear_argmax_forward(
+            ctx, A_dev, view, logits, M_head, N_head, pv, pi, argmax_ids, nullptr, nullptr);
+        std::vector<int32_t> got_argmax(M_head);
+        arena.copy_to_host(got_argmax.data(), argmax_ids, got_argmax.size() * sizeof(int32_t));
+        KernelCheckResult argmax_res{"Q6_K Fused Argmax (M=8, N=16384)", true, 0.0, 1.0};
+        for (int m = 0; m < M_head; ++m) {
+            float ref_max = -1e30f;
+            for (int n = 0; n < N_head; ++n) {
+                ref_max = std::max(ref_max, ref[static_cast<size_t>(m) * N_head + n]);
+            }
+            const int32_t id = got_argmax[m];
+            if (id < 0 || id >= N_head) {
+                argmax_res.passed = false;
+                continue;
+            }
+            const float selected = ref[static_cast<size_t>(m) * N_head + id];
+            const double error = ref_max - selected;
+            argmax_res.max_abs_err = std::max(argmax_res.max_abs_err, std::fabs(error));
+            if (error > 0.05f) argmax_res.passed = false;
+        }
+        report.all_passed &= argmax_res.passed;
+        report.checks.push_back(argmax_res);
     }
 
     ctx.w4a8_a_i8      = saved_i8;

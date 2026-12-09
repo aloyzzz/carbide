@@ -1043,29 +1043,45 @@ int main(int argc, char** argv) {
     if (cmd == "--sanity-gguf" && argc >= 3) {
         std::string gguf_path = argv[2];
         std::string mtp_model_path;
+        std::string dflash_model_path;
         int mtp_depth = 0;
+        bool mtp_depth_explicit = false;
         int max_tokens = 16;
         int max_context = 512;
         bool strict_vram = false;
+        int dflash_block = 0;
+        int dflash_vocab = 0;
+        std::string prompt_text;
         for (int i = 3; i < argc; ++i) {
             std::string arg = argv[i];
-            if (arg == "--mtp-depth" && i + 1 < argc) mtp_depth = std::stoi(argv[++i]);
+            if (arg == "--mtp-depth" && i + 1 < argc) { mtp_depth = std::stoi(argv[++i]); mtp_depth_explicit = true; }
             else if (arg == "--mtp-model" && i + 1 < argc) mtp_model_path = argv[++i];
+            else if (arg == "--dflash-model" && i + 1 < argc) dflash_model_path = argv[++i];
             else if (arg == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
             else if (arg == "--max-context" && i + 1 < argc) max_context = std::stoi(argv[++i]);
             else if (arg == "--strict-vram") strict_vram = true;
+            else if (arg == "--dflash-block" && i + 1 < argc) dflash_block = std::stoi(argv[++i]);
+            else if (arg == "--dflash-vocab" && i + 1 < argc) dflash_vocab = std::stoi(argv[++i]);
+            else if (arg == "--prompt" && i + 1 < argc) prompt_text = argv[++i];
         }
+        if (!dflash_model_path.empty() && !mtp_depth_explicit) mtp_depth = dflash_block > 0 ? dflash_block - 1 : 7;
         int rc = run_gguf_real_weight_sanity(gguf_path);
-        if (rc != 0 || mtp_depth <= 0) return rc;
+        if (rc != 0 || (mtp_depth <= 0 && dflash_model_path.empty())) return rc;
 
         carbide::QwenEngine engine;
         std::string err;
-        if (!engine.init_from_gguf(gguf_path, max_context, err, "", mtp_depth, mtp_model_path, strict_vram)) {
+        engine.set_dflash2_block_override(dflash_block);
+        engine.set_dflash2_vocab_limit(dflash_vocab);
+        if (!engine.init_from_gguf(gguf_path, max_context, err, "", mtp_depth, mtp_model_path, strict_vram, dflash_model_path)) {
             std::cerr << "GGUF load error: " << err << "\n";
             return 1;
         }
         std::cout << engine.vram_and_roofline_report() << "\n";
         std::vector<int32_t> prompt = {1, 42, 17, 99};
+        if (!prompt_text.empty() && engine.tokenizer().is_bpe()) {
+            prompt = engine.tokenizer().encode(engine.tokenizer().format_qwen_chat(prompt_text, "", true));
+        }
+        if (!dflash_model_path.empty()) engine.set_dflash2_probe(true);
         carbide::GenerationStats stats;
         auto out = engine.generate_with_stats(prompt, max_tokens, carbide::SamplingConfig::greedy(), stats, mtp_depth);
         std::cout << "[sanity-gguf MTP] generated=" << stats.completion_tokens
@@ -1073,7 +1089,13 @@ int main(int argc, char** argv) {
                   << " decode=" << stats.decode_ms << "ms (" << stats.decode_tok_s() << " tok/s)"
                   << " mtp_depth=" << stats.mtp_depth
                   << " accepted=" << stats.mtp_accepted << "/" << stats.mtp_drafted
-                  << " (" << (stats.mtp_acceptance_rate() * 100.0) << "%)\n";
+                  << " (" << (stats.mtp_acceptance_rate() * 100.0) << "%)"
+                  << " steps=" << stats.mtp_steps
+                  << " tok/step=" << static_cast<double>(stats.mtp_accepted + stats.mtp_steps) / std::max(1, stats.mtp_steps);
+        if (!prompt_text.empty() && out.size() > prompt.size()) {
+            std::cout << " text=\"" << engine.tokenizer().decode(std::vector<int32_t>(out.begin() + prompt.size(), out.end())) << "\"";
+        }
+        std::cout << "\n";
         return 0;
     }
 
@@ -1094,19 +1116,26 @@ int main(int argc, char** argv) {
         std::string model_path;
         std::string ple_gguf_path;
         std::string mtp_model_path;
+        std::string dflash_model_path;
+        bool mtp_depth_explicit = false;
         bool strict_vram = false;
         int max_context = 512;
         float mtp_conf = 0.0f;
         float mtp_evict_alpha = 0.0f;
+        int dflash_block = 0;
+        int dflash_vocab = 0;
 
         for (int i = 2; i < argc; ++i) {
             std::string arg = argv[i];
             if (arg == "--host" && i + 1 < argc) srv.host = argv[++i];
             else if (arg == "--port" && i + 1 < argc) srv.port = std::stoi(argv[++i]);
-            else if (arg == "--mtp-depth" && i + 1 < argc) srv.mtp_depth = std::stoi(argv[++i]);
+            else if (arg == "--mtp-depth" && i + 1 < argc) { srv.mtp_depth = std::stoi(argv[++i]); mtp_depth_explicit = true; }
             else if (arg == "--mtp-conf" && i + 1 < argc) mtp_conf = std::stof(argv[++i]);
             else if (arg == "--mtp-evict-alpha" && i + 1 < argc) mtp_evict_alpha = std::stof(argv[++i]);
             else if (arg == "--mtp-model" && i + 1 < argc) mtp_model_path = argv[++i];
+            else if (arg == "--dflash-model" && i + 1 < argc) dflash_model_path = argv[++i];
+            else if (arg == "--dflash-block" && i + 1 < argc) dflash_block = std::stoi(argv[++i]);
+            else if (arg == "--dflash-vocab" && i + 1 < argc) dflash_vocab = std::stoi(argv[++i]);
             else if (arg == "--max-context" && i + 1 < argc) max_context = std::stoi(argv[++i]);
             else if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
             else if (arg == "--ple-gguf" && i + 1 < argc) ple_gguf_path = argv[++i];
@@ -1138,12 +1167,16 @@ int main(int argc, char** argv) {
         std::cout << selftest.summary();
         if (!selftest.all_passed) return 1;
 
+        if (!dflash_model_path.empty() && !mtp_depth_explicit) srv.mtp_depth = dflash_block > 0 ? dflash_block - 1 : 7;
+
         carbide::QwenEngine engine;
+        engine.set_dflash2_block_override(dflash_block);
+        engine.set_dflash2_vocab_limit(dflash_vocab);
         if (!model_path.empty()) {
             std::string err;
             bool ok = false;
             if (model_path.size() >= 5 && model_path.substr(model_path.size() - 5) == ".gguf") {
-                ok = engine.init_from_gguf(model_path, max_context, err, ple_gguf_path, srv.mtp_depth, mtp_model_path, strict_vram);
+                ok = engine.init_from_gguf(model_path, max_context, err, ple_gguf_path, srv.mtp_depth, mtp_model_path, strict_vram, dflash_model_path);
             } else {
                 ok = engine.init_from_b60w4(model_path, err);
             }
@@ -1172,10 +1205,14 @@ int main(int argc, char** argv) {
         std::string model_path;
         std::string ple_gguf_path;
         std::string mtp_model_path;
+        std::string dflash_model_path;
+        bool mtp_depth_explicit = false;
         bool strict_vram = false;
         int mtp_depth = 3;
         float mtp_conf = 0.0f;
         float mtp_evict_alpha = 0.0f;
+        int dflash_block = 0;
+        int dflash_vocab = 0;
         int max_context = 2048;
         int max_tokens = 32;
         int prompt_len = 64;
@@ -1185,7 +1222,10 @@ int main(int argc, char** argv) {
             if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
             else if (arg == "--ple-gguf" && i + 1 < argc) ple_gguf_path = argv[++i];
             else if (arg == "--mtp-model" && i + 1 < argc) mtp_model_path = argv[++i];
-            else if (arg == "--mtp-depth" && i + 1 < argc) mtp_depth = std::stoi(argv[++i]);
+            else if (arg == "--dflash-model" && i + 1 < argc) dflash_model_path = argv[++i];
+            else if (arg == "--dflash-block" && i + 1 < argc) dflash_block = std::stoi(argv[++i]);
+            else if (arg == "--dflash-vocab" && i + 1 < argc) dflash_vocab = std::stoi(argv[++i]);
+            else if (arg == "--mtp-depth" && i + 1 < argc) { mtp_depth = std::stoi(argv[++i]); mtp_depth_explicit = true; }
             else if (arg == "--mtp-conf" && i + 1 < argc) mtp_conf = std::stof(argv[++i]);
             else if (arg == "--mtp-evict-alpha" && i + 1 < argc) mtp_evict_alpha = std::stof(argv[++i]);
             else if (arg == "--max-context" && i + 1 < argc) max_context = std::stoi(argv[++i]);
@@ -1205,11 +1245,15 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (!dflash_model_path.empty() && !mtp_depth_explicit) mtp_depth = dflash_block > 0 ? dflash_block - 1 : 7;
+
         carbide::QwenEngine engine;
+        engine.set_dflash2_block_override(dflash_block);
+        engine.set_dflash2_vocab_limit(dflash_vocab);
         if (!model_path.empty()) {
             std::string err;
             bool ok = (model_path.size() >= 5 && model_path.substr(model_path.size() - 5) == ".gguf")
-                ? engine.init_from_gguf(model_path, max_context, err, ple_gguf_path, mtp_depth, mtp_model_path, strict_vram)
+                ? engine.init_from_gguf(model_path, max_context, err, ple_gguf_path, mtp_depth, mtp_model_path, strict_vram, dflash_model_path)
                 : engine.init_from_b60w4(model_path, err);
             if (!ok) {
                 std::cerr << "Model load error: " << err << "\n";
