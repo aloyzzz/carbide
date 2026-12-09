@@ -194,21 +194,72 @@ void linear_forward(
         return;
     }
 
-    // F16 linear (used by MoE w_router & narrow ssm_alpha/beta):
-    // M==1: Split-K=8; 2<=M<=8: 128-GRF Small-M Split-K=8 (fixes narrow-N XVE starvation!); M>8: 4-row 64B-burst!
+    // F16 linear (used by MoE w_router & narrow ssm_beta_alpha):
+    // M==1: Split-K=16 (N<=256)/8; 2<=M<=8: Small-M Split-K=16 (N<=256)/8; M>8: XMX DPAS 16x16!
     const auto* W_h = reinterpret_cast<const sycl::half*>(W.data);
     if (M == 1) {
-        if (W.N <= 64 && W.K >= 1024 && (W.K % 32 == 0)) {
+        if (W.N <= 256 && W.K >= 1024 && (W.K % 32 == 0)) {
             launch_qwen_f16_decode_splitk_b60<16>(q, A_h, W_h, B_h, R_h, C_h, W.N, W.K);
         } else {
             launch_qwen_f16_decode_splitk_b60<8>(q, A_h, W_h, B_h, R_h, C_h, W.N, W.K);
         }
     } else if (M <= 8 && (W.K % 32 == 0)) {
-        if (W.N <= 64 && W.K >= 1024) {
+        if (W.N <= 256 && W.K >= 1024) {
             launch_qwen_f16_smallm_splitk_b60<16>(q, A_h, W_h, B_h, R_h, C_h, M, W.N, W.K);
         } else {
             launch_qwen_f16_smallm_splitk_b60<8>(q, A_h, W_h, B_h, R_h, C_h, M, W.N, W.K);
         }
+    } else if ((W.N % 16 == 0) && (W.K % 16 == 0)) {
+        // XMX DPAS F16 GEMM (16x16 tile: 2x xmx::dpas<8, 8, float> per K-step) for M > 8 prefill (moe_router)
+        const int N = W.N, K = W.K;
+        const int n_tiles = N / 16;
+        const int m_blks  = (M + 15) / 16;
+        q.parallel_for(sycl::range<2>(static_cast<size_t>(m_blks), static_cast<size_t>(n_tiles)), [=](sycl::item<2> idx) SYCL_ESIMD_KERNEL {
+            const int m0     = static_cast<int>(idx.get_id(0)) * 16;
+            const int n_tile = static_cast<int>(idx.get_id(1));
+            const int n0     = n_tile * 16;
+            simd<float, 128> acc0(0.0f), acc1(0.0f);
+            for (int k = 0; k < K; k += 16) {
+                simd<sycl::half, 128> a0, a1;
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    int r0 = (m0 + r < M)     ? (m0 + r)     : (M - 1);
+                    int r1 = (m0 + 8 + r < M) ? (m0 + 8 + r) : (M - 1);
+                    a0.select<16, 1>(r * 16) = block_load<sycl::half, 16>(A_h + static_cast<size_t>(r0) * K + k);
+                    a1.select<16, 1>(r * 16) = block_load<sycl::half, 16>(A_h + static_cast<size_t>(r1) * K + k);
+                }
+                // Pack 16 rows x 16 cols of W_h[n0..n0+15, k..k+15] into VNNI-2 [8(d), 16(n), 2(k_sub)]
+                simd<sycl::half, 256> b_vnni;
+                #pragma unroll
+                for (int lane = 0; lane < 16; ++lane) {
+                    simd<sycl::half, 16> wr = block_load<sycl::half, 16>(W_h + static_cast<size_t>(n0 + lane) * K + k);
+                    #pragma unroll
+                    for (int d = 0; d < 8; ++d) {
+                        b_vnni[d * 32 + lane * 2 + 0] = wr[2 * d + 0];
+                        b_vnni[d * 32 + lane * 2 + 1] = wr[2 * d + 1];
+                    }
+                }
+                acc0 = xmx::dpas<8, 8, float>(acc0, b_vnni, a0);
+                acc1 = xmx::dpas<8, 8, float>(acc1, b_vnni, a1);
+            }
+            simd<float, 16> bias_v(0.0f);
+            if (B_h != nullptr) bias_v = block_load<sycl::half, 16>(B_h + n0);
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                int r0 = m0 + r;
+                if (r0 < M) {
+                    simd<float, 16> v = acc0.select<16, 1>(r * 16) + bias_v;
+                    if (R_h != nullptr) v += simd<float, 16>(block_load<sycl::half, 16>(R_h + static_cast<size_t>(r0) * N + n0));
+                    block_store<sycl::half, 16>(C_h + static_cast<size_t>(r0) * N + n0, simd<sycl::half, 16>(v));
+                }
+                int r1 = m0 + 8 + r;
+                if (r1 < M) {
+                    simd<float, 16> v = acc1.select<16, 1>(r * 16) + bias_v;
+                    if (R_h != nullptr) v += simd<float, 16>(block_load<sycl::half, 16>(R_h + static_cast<size_t>(r1) * N + n0));
+                    block_store<sycl::half, 16>(C_h + static_cast<size_t>(r1) * N + n0, simd<sycl::half, 16>(v));
+                }
+            }
+        });
     } else if ((W.K % 32 == 0)) {
         const int N = W.N, K = W.K;
         const int m_blks = (M + 3) / 4;
@@ -1854,7 +1905,7 @@ void qwen4_hc_pre_mix(
     half_t* gate_scratch,
     int M, int H, int hc, int hc_lr, float eps) {
 
-    if (M >= 1 && M <= 8 && hc == 4 && rrms_scratch != nullptr &&
+    if (M >= 1 && hc == 4 && rrms_scratch != nullptr &&
         W_down.format == QuantFormat::Q8_0_B60_VNNI2 &&
         W_up.format == QuantFormat::Q8_0_B60_VNNI2 &&
         (H % 32 == 0) && (hc_lr % 32 == 0) && (W_down.N % 16 == 0) &&
@@ -1864,7 +1915,7 @@ void qwen4_hc_pre_mix(
         const auto* r_h = reinterpret_cast<const sycl::half*>(R_in);
         const auto* w_h = reinterpret_cast<const sycl::half*>(w_norm);
 
-        // Stage 1: Zero-copy rrms scalars ONLY ([M, 4] floats = 80B instead of 80KB buf_hc_xn_!)
+        // Stage 1: Zero-copy rrms scalars ONLY ([M, 4] floats instead of [M, 4, H] buf_hc_xn_!)
         constexpr int WG_THREADS = 16;
         const int chunks = H / 32;
         sycl::nd_range<2> ndr({static_cast<size_t>(M * hc), static_cast<size_t>(WG_THREADS)}, {1, WG_THREADS});
@@ -1888,22 +1939,26 @@ void qwen4_hc_pre_mix(
             }
         });
 
-        // Stage 2: Fused RMSNorm + down_inject Q8_0 XMX DPAS (SK=32, RC=4/8, double-buffered)
-        launch_qwen4_hc_down_rmsnorm_q8_b60(
-            q, r_h, w_h, rrms_scratch,
-            reinterpret_cast<const int8_t*>(W_down.data),
-            reinterpret_cast<const sycl::half*>(W_down.scales),
-            reinterpret_cast<sycl::half*>(lo_out),
-            M, W_down.N, H, hc);
+        // Stage 2 & 3: Fused zero-copy RMSNorm + down_inject + silu_up_mix (tiled in 8-row slices for M > 8 prefill!)
+        for (int m0 = 0; m0 < M; m0 += 8) {
+            const int step = (M - m0 < 8) ? (M - m0) : 8;
+            const sycl::half* r_tile    = r_h + static_cast<size_t>(m0) * hc * H;
+            const float*      rrms_tile = rrms_scratch + static_cast<size_t>(m0) * hc;
+            sycl::half*       lo_tile   = reinterpret_cast<sycl::half*>(lo_out) + static_cast<size_t>(m0) * W_down.N;
+            sycl::half*       mix_tile  = reinterpret_cast<sycl::half*>(mixed_out) + static_cast<size_t>(m0) * H;
 
-        // Stage 3: Fused RMSNorm + SiLU + up_mix Q8_0 XMX DPAS (1-wave, RC=4/8, double-buffered)
-        launch_qwen4_hc_silu_up_mix_rmsnorm_q8_b60(
-            q, r_h, w_h, rrms_scratch,
-            reinterpret_cast<const sycl::half*>(lo_out),
-            reinterpret_cast<const int8_t*>(W_up.data),
-            reinterpret_cast<const sycl::half*>(W_up.scales),
-            reinterpret_cast<sycl::half*>(mixed_out),
-            M, H, hc, hc_lr, W_down.N);
+            launch_qwen4_hc_down_rmsnorm_q8_b60(
+                q, r_tile, w_h, rrms_tile,
+                reinterpret_cast<const int8_t*>(W_down.data),
+                reinterpret_cast<const sycl::half*>(W_down.scales),
+                lo_tile, step, W_down.N, H, hc);
+
+            launch_qwen4_hc_silu_up_mix_rmsnorm_q8_b60(
+                q, r_tile, w_h, rrms_tile, lo_tile,
+                reinterpret_cast<const int8_t*>(W_up.data),
+                reinterpret_cast<const sycl::half*>(W_up.scales),
+                mix_tile, step, H, hc, hc_lr, W_down.N);
+        }
         return;
     }
 

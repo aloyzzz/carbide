@@ -148,6 +148,49 @@ inline void load_w4_swiglu_group_meta(
     }
 }
 
+// Coalesced 256-weight super-block accumulator for compact W4 g32 (Meta_u8 != nullptr):
+// Issues ONE 256B Meta_u8 burst + TWO 32B FP16 super-scale loads per 256 weights (8x fewer metadata loads!),
+// double-buffering 256B weight bursts across all 8 groups in the super-block.
+inline void accumulate_w4_g32_superblock(
+    const sycl::half* X,
+    const uint8_t*    W_row_base,
+    const sycl::half* Scales,
+    const sycl::half* Szps,
+    const uint8_t*    Meta_u8,
+    size_t n_tile, int g_tiles, int sb,
+    simd<float, 16>& acc_total) SYCL_ESIMD_FUNCTION {
+    const size_t sb_tiles = static_cast<size_t>(g_tiles >> 3);
+    const size_t sb_off   = (n_tile * sb_tiles + static_cast<size_t>(sb)) * 16;
+    const size_t g_base   = static_cast<size_t>(sb) * 8;
+    simd<float, 16>    d_sb    = load_stream<sycl::half, 16, 32>(Scales  + sb_off);
+    simd<float, 16>    dmin_sb = load_stream<sycl::half, 16, 32>(Szps    + sb_off);
+    simd<uint8_t, 256> mq_sb   = load_stream<uint8_t, 256, 64>(Meta_u8 + (n_tile * static_cast<size_t>(g_tiles) + g_base) * 32);
+    simd<uint8_t, 256> raw_cur = load_stream<uint8_t, 256, 64>(W_row_base + g_base * 256);
+
+    #pragma unroll
+    for (int sub = 0; sub < 8; ++sub) {
+        simd<uint8_t, 256> raw_next;
+        if (sub + 1 < 8) {
+            raw_next = load_stream<uint8_t, 256, 64>(W_row_base + (g_base + static_cast<size_t>(sub + 1)) * 256);
+        }
+        simd<float, 16> sc_g  = d_sb    * simd<float, 16>(mq_sb.select<16, 1>(sub * 32));
+        simd<float, 16> szp_g = dmin_sb * simd<float, 16>(mq_sb.select<16, 1>(sub * 32 + 16));
+        simd<float, 32> x_vec = load_cached<sycl::half, 32, 64>(X + (g_base + sub) * 32);
+        float x_sum = sycl::ext::intel::esimd::reduce<float>(x_vec, std::plus<>{});
+        simd<float, 16> acc_q(0.0f);
+        #pragma unroll
+        for (int d = 0; d < 16; ++d) {
+            simd<uint8_t, 16> packed = raw_cur.select<16, 1>(d * 16);
+            float xe = x_vec[2 * d];
+            float xo = x_vec[2 * d + 1];
+            acc_q += xe * simd<float, 16>(packed & 0x0F);
+            acc_q += xo * simd<float, 16>(packed >> 4);
+        }
+        acc_total += acc_q * sc_g + x_sum * szp_g;
+        raw_cur = raw_next;
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -194,7 +237,11 @@ void launch_qwen_w4a16_decode_splitk_b60(
         simd<float, 16> acc_total(0.0f);
 
         if constexpr (GROUP_SIZE == 32) {
-            if (g_start < g_end) {
+            if (Meta_u8 != nullptr && (g_start & 7) == 0 && (g_end & 7) == 0) {
+                for (int sb = (g_start >> 3); sb < (g_end >> 3); ++sb) {
+                    accumulate_w4_g32_superblock(X, w_row_base, Scales, Szps, Meta_u8, n_tile, g_tiles, sb, acc_total);
+                }
+            } else if (g_start < g_end) {
                 simd<float, 16>    sc_cur, szp_cur;
                 load_w4_group_meta(Scales, Szps, Meta_u8, n_tile, g_tiles, g_start, sc_cur, szp_cur);
                 simd<uint8_t, 256> raw_cur = load_stream<uint8_t, 256, 64>(w_row_base + static_cast<size_t>(g_start) * 256);
@@ -298,7 +345,12 @@ void launch_qwen_w4a16_decode_nosplit_b60(
         simd<float, 16> acc_total(0.0f);
 
         if constexpr (GROUP_SIZE == 32) {
-            if (g_tiles > 0) {
+            if (Meta_u8 != nullptr && (g_tiles & 7) == 0) {
+                const uint8_t* w_row_base = W_packed + row_k_base * 128;
+                for (int sb = 0; sb < (g_tiles >> 3); ++sb) {
+                    accumulate_w4_g32_superblock(X, w_row_base, Scales, Szps, Meta_u8, n_tile, g_tiles, sb, acc_total);
+                }
+            } else if (g_tiles > 0) {
                 simd<float, 16>    sc_cur, szp_cur;
                 load_w4_group_meta(Scales, Szps, Meta_u8, n_tile, g_tiles, 0, sc_cur, szp_cur);
                 simd<uint8_t, 256> raw_cur = load_stream<uint8_t, 256, 64>(W_packed + row_k_base * 128);
@@ -400,7 +452,12 @@ void launch_qwen_w4a16_decode_nosplit_argmax_b60(
             simd<float, 16> acc_total(0.0f);
 
             if constexpr (GROUP_SIZE == 32) {
-                if (g_tiles > 0) {
+                if (Meta_u8 != nullptr && (g_tiles & 7) == 0) {
+                    const uint8_t* w_row_base = W_packed + row_k_base * 128;
+                    for (int sb = 0; sb < (g_tiles >> 3); ++sb) {
+                        accumulate_w4_g32_superblock(X, w_row_base, Scales, Szps, Meta_u8, n_tile, g_tiles, sb, acc_total);
+                    }
+                } else if (g_tiles > 0) {
                     simd<float, 16>    sc_cur, szp_cur;
                     load_w4_group_meta(Scales, Szps, Meta_u8, n_tile, g_tiles, 0, sc_cur, szp_cur);
                     simd<uint8_t, 256> raw_cur = load_stream<uint8_t, 256, 64>(W_packed + row_k_base * 128);

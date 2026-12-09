@@ -1297,6 +1297,12 @@ bool QwenEngine::init_from_gguf(const std::string& gguf_path, int max_context_ov
                         dequantize_row_q6_k(reinterpret_cast<const BlockQ6K*>(src_row), fp32_row.data(), H);
                     } else if (t_lm_raw->type == GGMLType::Q8_0) {
                         dequantize_row_q8_0(reinterpret_cast<const BlockQ8_0*>(src_row), fp32_row.data(), H);
+                    } else if (t_lm_raw->type == GGMLType::Q5_K) {
+                        dequantize_row_q5_k(reinterpret_cast<const BlockQ5K*>(src_row), fp32_row.data(), H);
+                    } else if (t_lm_raw->type == GGMLType::IQ4_NL) {
+                        dequantize_row_iq4_nl(reinterpret_cast<const BlockIQ4NL*>(src_row), fp32_row.data(), H);
+                    } else if (t_lm_raw->type == GGMLType::IQ4_XS) {
+                        dequantize_row_iq4_xs(reinterpret_cast<const BlockIQ4XS*>(src_row), fp32_row.data(), H);
                     } else {
                         auto hvec = load_gguf_vec_as_fp16(src_row, t_lm_raw->type, H);
                         for (int k = 0; k < H; ++k) fp32_row[k] = hvec[k].to_float();
@@ -1333,6 +1339,12 @@ bool QwenEngine::init_from_gguf(const std::string& gguf_path, int max_context_ov
                             dequantize_row_q6_k(reinterpret_cast<const BlockQ6K*>(src_row), fp32_row.data(), H);
                         } else if (t_embd_raw->type == GGMLType::Q8_0) {
                             dequantize_row_q8_0(reinterpret_cast<const BlockQ8_0*>(src_row), fp32_row.data(), H);
+                        } else if (t_embd_raw->type == GGMLType::Q5_K) {
+                            dequantize_row_q5_k(reinterpret_cast<const BlockQ5K*>(src_row), fp32_row.data(), H);
+                        } else if (t_embd_raw->type == GGMLType::IQ4_NL) {
+                            dequantize_row_iq4_nl(reinterpret_cast<const BlockIQ4NL*>(src_row), fp32_row.data(), H);
+                        } else if (t_embd_raw->type == GGMLType::IQ4_XS) {
+                            dequantize_row_iq4_xs(reinterpret_cast<const BlockIQ4XS*>(src_row), fp32_row.data(), H);
                         } else {
                             auto hvec = load_gguf_vec_as_fp16(src_row, t_embd_raw->type, H);
                             for (int k = 0; k < H; ++k) fp32_row[k] = hvec[k].to_float();
@@ -3505,9 +3517,11 @@ std::vector<int32_t> QwenEngine::generate_with_stats(
     stats_out.completion_tokens = generated;
 
     if (diag_on) {
+        bool any_mtp_k_ok = mtp_draft_graph_ok_;
+        for (bool ok : mtp_draft_k_graph_ok_) any_mtp_k_ok = any_mtp_k_ok || ok;
         diag_report_.decode_graph_ok    = decode_graph_ok_;
         diag_report_.verify_graph_ok    = verify_graph_any_ok_;
-        diag_report_.mtp_draft_graph_ok = mtp_draft_graph_ok_;
+        diag_report_.mtp_draft_graph_ok = any_mtp_k_ok;
         std::cout << diag_report_.format_text(stats_out, estimated_decode_roofline_tok_s()) << std::flush;
     }
     return out;
