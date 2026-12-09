@@ -167,42 +167,49 @@ QwenEngine::~QwenEngine() {
 }
 
 void QwenEngine::start_ple_worker() {
-    if (ple_worker_.joinable()) return;
+    if (ple_pool_started_) return;
     ple_worker_stop_ = false;
     ple_jobs_head_ = ple_jobs_tail_ = ple_jobs_queued_ = ple_jobs_inflight_ = 0;
-    ple_worker_ = std::thread([this]() {
-        while (true) {
-            PLEJob job{};
-            {
-                std::unique_lock<std::mutex> lk(ple_mu_);
-                ple_cv_in_.wait(lk, [this]() { return ple_worker_stop_ || ple_jobs_queued_ > 0; });
-                if (ple_worker_stop_ && ple_jobs_queued_ == 0) return;
-                job = ple_jobs_[ple_jobs_head_];
-                ple_jobs_head_ = (ple_jobs_head_ + 1) % MAX_VERIFY_SPEC;
-                --ple_jobs_queued_;
+    ple_pool_started_ = true;
+    for (int t = 0; t < PLE_POOL_THREADS; ++t) {
+        ple_workers_[t] = std::thread([this]() {
+            while (true) {
+                PLEJob job{};
+                {
+                    std::unique_lock<std::mutex> lk(ple_mu_);
+                    ple_cv_in_.wait(lk, [this]() { return ple_worker_stop_ || ple_jobs_queued_ > 0; });
+                    if (ple_worker_stop_ && ple_jobs_queued_ == 0) return;
+                    job = ple_jobs_[ple_jobs_head_];
+                    ple_jobs_head_ = (ple_jobs_head_ + 1) % PLE_QUEUE_CAP;
+                    --ple_jobs_queued_;
+                    ple_cv_done_.notify_all();
+                }
+                compute_ple_row_into(job.tok, job.prev0, job.prev1, job.dst);
+                {
+                    std::lock_guard<std::mutex> lk(ple_mu_);
+                    --ple_jobs_inflight_;
+                    if (ple_jobs_inflight_ == 0) ple_cv_done_.notify_all();
+                }
             }
-            compute_ple_row_into(job.tok, job.prev0, job.prev1, job.dst);
-            {
-                std::lock_guard<std::mutex> lk(ple_mu_);
-                --ple_jobs_inflight_;
-                if (ple_jobs_inflight_ == 0) ple_cv_done_.notify_all();
-            }
-        }
-    });
+        });
+    }
 }
 
 void QwenEngine::stop_ple_worker() {
-    if (!ple_worker_.joinable()) return;
+    if (!ple_pool_started_) return;
     {
         std::lock_guard<std::mutex> lk(ple_mu_);
         ple_worker_stop_ = true;
     }
     ple_cv_in_.notify_all();
-    ple_worker_.join();
+    for (auto& w : ple_workers_) {
+        if (w.joinable()) w.join();
+    }
+    ple_pool_started_ = false;
 }
 
 void QwenEngine::drain_ple_worker() {
-    if (!ple_worker_.joinable()) return;
+    if (!ple_pool_started_) return;
     std::unique_lock<std::mutex> lk(ple_mu_);
     ple_cv_done_.wait(lk, [this]() { return ple_jobs_inflight_ == 0 && ple_jobs_queued_ == 0; });
 }
@@ -214,6 +221,7 @@ void QwenEngine::init_backend_queue() {
         ctx_.queue = owned_queue_.get();
         decode_graph_.init_sycl(*ctx_.queue);
         for (auto& vg : verify_graphs_) vg.init_sycl(*ctx_.queue);
+        for (auto& pg : verify_pre_ple_graphs_) pg.init_sycl(*ctx_.queue);
         mtp_draft_graph_.init_sycl(*ctx_.queue);
         for (auto& dg : mtp_draft_k_graphs_) dg.init_sycl(*ctx_.queue);
     }
@@ -1579,8 +1587,13 @@ void QwenEngine::init_scratch_and_kv() {
         ple_row_cache_.assign(1048576, PLECacheEntry{});
     }
     ple_prefetch_count_ = 0;
+    first_ple_layer_ = -1;
+    for (int l = 0; l < static_cast<int>(weights_.layers.size()); ++l) {
+        if (weights_.layers[l].has_ple) { first_ple_layer_ = l; break; }
+    }
     decode_graph_.reset();
     for (auto& vg : verify_graphs_) vg.reset();
+    for (auto& pg : verify_pre_ple_graphs_) pg.reset();
     mtp_draft_graph_.reset();
     for (auto& dg : mtp_draft_k_graphs_) dg.reset();
     decode_graph_tried_    = false;
@@ -1729,20 +1742,28 @@ void QwenEngine::compute_ple_row_into(int32_t tok, int32_t prev0, int32_t prev1,
             if (row_idx >= ple_table_rows_) row_idx = 0;
 
             if (use_cache) {
-                // Fast direct-mapped RAM cache lookup (only single-threaded or per-slot safe)
-                auto& entry = ple_row_cache_[static_cast<size_t>((row_idx * 2654435761ULL) >> 17) & cache_mask];
-                if (entry.row_idx == row_idx) {
-                    std::memcpy(dst_m + h * h_dim, entry.vals, static_cast<size_t>(h_dim) * sizeof(half_t));
-                    continue;
+                const size_t slot_idx = static_cast<size_t>((row_idx * 2654435761ULL) >> 17) & cache_mask;
+                auto& stripe_lk = ple_cache_locks_[slot_idx & (PLE_CACHE_STRIPES - 1)];
+                auto& entry = ple_row_cache_[slot_idx];
+                {
+                    std::lock_guard<std::mutex> g_lk(stripe_lk);
+                    if (entry.row_idx == row_idx) {
+                        std::memcpy(dst_m + h * h_dim, entry.vals, static_cast<size_t>(h_dim) * sizeof(half_t));
+                        continue;
+                    }
                 }
                 const uint8_t* row_ptr = ple_table_data_ + row_idx * row_bytes;
                 dequantize_row_iq4_nl(reinterpret_cast<const BlockIQ4NL*>(row_ptr), local_row, h_dim);
+                half_t tmp_h[128];
                 for (int d = 0; d < h_dim; ++d) {
-                    half_t hv = half_t::from_float(local_row[d]);
-                    dst_m[h * h_dim + d] = hv;
-                    entry.vals[d] = hv;
+                    tmp_h[d] = half_t::from_float(local_row[d]);
+                    dst_m[h * h_dim + d] = tmp_h[d];
                 }
-                entry.row_idx = row_idx;
+                {
+                    std::lock_guard<std::mutex> g_lk(stripe_lk);
+                    std::memcpy(entry.vals, tmp_h, static_cast<size_t>(h_dim) * sizeof(half_t));
+                    entry.row_idx = row_idx;
+                }
             } else {
                 const uint8_t* row_ptr = ple_table_data_ + row_idx * row_bytes;
                 if (ple_table_type_ == GGMLType::IQ4_NL) {
@@ -1764,14 +1785,14 @@ void QwenEngine::start_ple_prefetch_slot(int slot, int32_t tok, int32_t prev0, i
     if (host_ple_emb_.size() < static_cast<size_t>(MAX_VERIFY_SPEC) * H) {
         host_ple_emb_.resize(static_cast<size_t>(MAX_VERIFY_SPEC) * H);
     }
-    if (!ple_worker_.joinable()) start_ple_worker();
+    if (!ple_pool_started_) start_ple_worker();
     ple_prefetch_toks_[slot] = tok;
     half_t* dst = host_ple_emb_.data() + static_cast<size_t>(slot) * H;
     {
         std::unique_lock<std::mutex> lk(ple_mu_);
-        ple_cv_done_.wait(lk, [this]() { return ple_jobs_queued_ < MAX_VERIFY_SPEC; });
+        ple_cv_done_.wait(lk, [this]() { return ple_jobs_queued_ < PLE_QUEUE_CAP; });
         ple_jobs_[ple_jobs_tail_] = PLEJob{tok, prev0, prev1, dst};
-        ple_jobs_tail_ = (ple_jobs_tail_ + 1) % MAX_VERIFY_SPEC;
+        ple_jobs_tail_ = (ple_jobs_tail_ + 1) % PLE_QUEUE_CAP;
         ++ple_jobs_queued_;
         ++ple_jobs_inflight_;
     }
@@ -1815,11 +1836,62 @@ void QwenEngine::prepare_ple_embeddings(const int32_t* tokens, int M) {
     drain_ple_worker();
     ple_prefetch_count_ = 0;
 
-    for (int m = 0; m < M; ++m) {
-        half_t* dst_m = host_ple_emb_.data() + static_cast<size_t>(m) * H;
-        compute_ple_row_into(tokens[m], ple_prev_tokens_[0], ple_prev_tokens_[1], dst_m);
+    if (M == 1) {
+        compute_ple_row_into(tokens[0], ple_prev_tokens_[0], ple_prev_tokens_[1], host_ple_emb_.data());
         ple_prev_tokens_[0] = ple_prev_tokens_[1];
-        ple_prev_tokens_[1] = tokens[m];
+        ple_prev_tokens_[1] = tokens[0];
+    } else {
+        if (!ple_pool_started_) start_ple_worker();
+        std::vector<PLEJob> batch_jobs(static_cast<size_t>(M));
+        for (int m = 0; m < M; ++m) {
+            batch_jobs[m] = PLEJob{tokens[m], ple_prev_tokens_[0], ple_prev_tokens_[1],
+                                   host_ple_emb_.data() + static_cast<size_t>(m) * H};
+            ple_prev_tokens_[0] = ple_prev_tokens_[1];
+            ple_prev_tokens_[1] = tokens[m];
+        }
+#if defined(__linux__)
+        // Issue upfront MADV_WILLNEED across cache-missed PLE pages to turn serial QD=1 faults into parallel readahead
+        if (M >= 2 && ple_table_type_ == GGMLType::IQ4_NL && cfg.ple_head_dim == 128) {
+            const size_t row_bytes = static_cast<size_t>(cfg.ple_head_dim / 32) * sizeof(BlockIQ4NL);
+            const size_t cache_mask = ple_row_cache_.empty() ? 0 : (ple_row_cache_.size() - 1);
+            for (int m = 0; m < M; ++m) {
+                int64_t ctx_w[4] = {batch_jobs[m].tok, 0, 0, 0};
+                int32_t hist[2]  = {batch_jobs[m].prev0, batch_jobs[m].prev1};
+                bool cut = false;
+                for (int s = 1; s < ngram_n; ++s) {
+                    int32_t t = cut ? -1 : hist[2 - s];
+                    cut = cut || (t < 0) || (t == cfg.ple_eos_token_id);
+                    ctx_w[s] = cut ? cfg.ple_eos_token_id : t;
+                }
+                for (int n = 2; n <= ngram_n; ++n) {
+                    uint64_t mixed = 0;
+                    for (int k = 0; k < n; ++k) mixed ^= static_cast<uint64_t>(ctx_w[k]) * cfg.ple_multipliers[k];
+                    int base = (n - 2) * h_per_ng;
+                    for (int g = 0; g < h_per_ng; ++g) {
+                        int h = base + g;
+                        uint64_t ridx = (mixed % cfg.ple_head_vocab_sizes[h]) + cfg.ple_head_offsets[h];
+                        if (ridx >= ple_table_rows_) ridx = 0;
+                        if (cache_mask > 0 && ple_row_cache_[static_cast<size_t>((ridx * 2654435761ULL) >> 17) & cache_mask].row_idx == ridx) {
+                            continue;
+                        }
+                        uintptr_t addr = reinterpret_cast<uintptr_t>(ple_table_data_ + ridx * row_bytes);
+                        uintptr_t page = addr & ~static_cast<uintptr_t>(4095);
+                        ::madvise(reinterpret_cast<void*>(page), 4096, MADV_WILLNEED);
+                    }
+                }
+            }
+        }
+#endif
+        for (int m = 0; m < M; ++m) {
+            std::unique_lock<std::mutex> lk(ple_mu_);
+            ple_cv_done_.wait(lk, [this]() { return ple_jobs_queued_ < PLE_QUEUE_CAP; });
+            ple_jobs_[ple_jobs_tail_] = batch_jobs[m];
+            ple_jobs_tail_ = (ple_jobs_tail_ + 1) % PLE_QUEUE_CAP;
+            ++ple_jobs_queued_;
+            ++ple_jobs_inflight_;
+        }
+        ple_cv_in_.notify_all();
+        drain_ple_worker();
     }
     scratch_arena_.copy_from_host_async(buf_ple_emb_, host_ple_emb_.data(), static_cast<size_t>(M) * H * sizeof(half_t));
 }
@@ -2077,12 +2149,10 @@ void QwenEngine::run_layer_weights(
     if (cfg.num_experts > 0 && !lw.experts_gate_up.empty()) {
         {
             ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::MOE_ROUTER);
-            kernels::linear_forward(ctx_, buf_x_norm_, lw.w_router, nullptr, buf_moe_r_, M);
-            kernels::moe_router_topk(
-                ctx_, buf_moe_r_, buf_topk_id_, buf_topk_w_, M, cfg.num_experts, cfg.num_experts_per_tok, true,
-                lw.moe_table.shared_gated ? buf_x_norm_ : nullptr,
-                lw.moe_table.shared_gated ? lw.shared_gate_inp : nullptr,
-                H);
+            kernels::moe_router_gemv_topk(
+                ctx_, buf_x_norm_, lw.w_router, buf_moe_r_,
+                buf_topk_id_, buf_topk_w_, M, cfg.num_experts, cfg.num_experts_per_tok, true,
+                lw.moe_table.shared_gated ? lw.shared_gate_inp : nullptr, H);
         }
 
         {
@@ -2575,25 +2645,30 @@ std::vector<float> QwenEngine::forward(const std::vector<int32_t>& tokens, int s
 void QwenEngine::run_verify_body(
     int start_pos, int M, const int32_t* dev_start_pos,
     const uint32_t* gdn_src_slots, const uint32_t* gdn_dst_slots,
-    bool gpu_argmax) {
+    bool gpu_argmax, int layer_beg, int layer_end, bool run_head) {
 
     const auto& cfg = weights_.config;
     const int H = cfg.hidden_size;
     const bool use_hc = !weights_.layers.empty() && weights_.layers[0].has_hc;
     const bool ops_diag = (diagnose_level_ == DiagnoseLevel::OPS);
+    const int l_end = (layer_end < 0 || layer_end > cfg.num_layers) ? cfg.num_layers : layer_end;
 
-    if (use_hc) {
+    if (use_hc && layer_beg == 0) {
         ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::HC_BROADCAST);
         kernels::qwen4_hc_broadcast(ctx_, buf_x_, buf_hc_R_, M, H, cfg.hc_count);
     }
 
     int kv_layer_idx = 0;
-    for (int l = 0; l < cfg.num_layers; ++l) {
+    for (int l = 0; l < layer_beg; ++l) {
+        if (weights_.layers[l].type != LayerType::GATED_DELTANET) ++kv_layer_idx;
+    }
+    for (int l = layer_beg; l < l_end; ++l) {
         run_layer(l, kv_layer_idx, start_pos, M, dev_start_pos, gdn_src_slots, gdn_dst_slots);
         if (weights_.layers[l].type != LayerType::GATED_DELTANET) {
             ++kv_layer_idx;
         }
     }
+    if (!run_head) return;
 
     // Batched final norm + single lm_head GEMM over all M verification tokens
     if (weights_.has_output_hc) {
@@ -2660,11 +2735,14 @@ std::vector<int32_t> QwenEngine::forward_batch_sampled(
     }
     if (diag_on) { diag_report_.mtp_verify_embd_ms += elapsed_ms(t0); t0 = std::chrono::steady_clock::now(); }
 
-    if (ple_table_data_ != nullptr) {
+    const bool split_ple = (!ops_diag && ple_table_data_ != nullptr && first_ple_layer_ > 0 &&
+                            M >= 1 && M <= VERIFY_GRAPH_CACHE_MAX);
+
+    if (!split_ple && ple_table_data_ != nullptr) {
         ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::PLE_HOST_LOOKUP);
         prepare_ple_embeddings(tokens.data(), M);
     }
-    if (diag_on) { diag_report_.mtp_verify_ple_ms += elapsed_ms(t0); t0 = std::chrono::steady_clock::now(); }
+    if (!split_ple && diag_on) { diag_report_.mtp_verify_ple_ms += elapsed_ms(t0); t0 = std::chrono::steady_clock::now(); }
 
     const bool chain_gdn = use_spec_slots &&
                            (cfg.arch == QwenArch::QWEN4_HYBRID) &&
@@ -2696,6 +2774,43 @@ std::vector<int32_t> QwenEngine::forward_batch_sampled(
 
     if (ops_diag || M < 1 || M > VERIFY_GRAPH_CACHE_MAX) {
         run_verify_body(start_pos, M, &dev_verify_params_->pos_base, dev_src_slots, dev_dst_slots, is_greedy_no_pen);
+    } else if (split_ple) {
+        if (!verify_graph_tried_[M] || verify_graph_argmax_[M] != is_greedy_no_pen) {
+            verify_pre_ple_graphs_[M].reset();
+            verify_graphs_[M].reset();
+            verify_graph_tried_[M]  = true;
+            verify_graph_argmax_[M] = is_greedy_no_pen;
+            bool ok_pre = verify_pre_ple_graphs_[M].capture([&]() {
+                run_verify_body(start_pos, M, &dev_verify_params_->pos_base, dev_src_slots, dev_dst_slots,
+                                is_greedy_no_pen, 0, first_ple_layer_, false);
+            });
+            bool ok_post = verify_graphs_[M].capture([&]() {
+                run_verify_body(start_pos, M, &dev_verify_params_->pos_base, dev_src_slots, dev_dst_slots,
+                                is_greedy_no_pen, first_ple_layer_, cfg.num_layers, true);
+            });
+            verify_graph_ok_[M] = ok_pre && ok_post;
+            if (verify_graph_ok_[M]) verify_graph_any_ok_ = true;
+            if (diag_on) { diag_report_.mtp_verify_capture_ms += elapsed_ms(t0); t0 = std::chrono::steady_clock::now(); }
+            std::cout << "[carbide] VerifyGraphCapture(M=" << M << ", " << (is_greedy_no_pen ? "argmax" : "logits")
+                      << ", ple_split=" << first_ple_layer_ << "): "
+                      << (verify_graph_ok_[M] ? "ENABLED (overlapped PLE)" : "FALLBACK") << std::endl;
+        }
+        // Launch layers [0 .. first_ple_layer_) on GPU immediately, then finish host PLE lookup + H2D in parallel!
+        if (verify_graph_ok_[M]) {
+            verify_pre_ple_graphs_[M].replay_async();
+        } else {
+            run_verify_body(start_pos, M, &dev_verify_params_->pos_base, dev_src_slots, dev_dst_slots,
+                            is_greedy_no_pen, 0, first_ple_layer_, false);
+        }
+        auto tple0 = diag_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        prepare_ple_embeddings(tokens.data(), M);
+        if (diag_on) { diag_report_.mtp_verify_ple_ms += elapsed_ms(tple0); t0 = std::chrono::steady_clock::now(); }
+        if (verify_graph_ok_[M]) {
+            verify_graphs_[M].replay_async();
+        } else {
+            run_verify_body(start_pos, M, &dev_verify_params_->pos_base, dev_src_slots, dev_dst_slots,
+                            is_greedy_no_pen, first_ple_layer_, cfg.num_layers, true);
+        }
     } else if (!verify_graph_tried_[M] || verify_graph_argmax_[M] != is_greedy_no_pen) {
         verify_graphs_[M].reset();
         verify_graph_tried_[M]  = true;
@@ -2894,18 +3009,11 @@ int32_t QwenEngine::mtp_draft_next(int32_t token_id, int mtp_pos, half_t* h_stat
                 ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::MTP_EH_PROJ);
                 kernels::fused_rmsnorm(ctx_, buf_mtp_tmp_, mtp.enorm, buf_mtp_tmp_, nullptr, nullptr, 1, H, cfg.rms_norm_eps, false);
                 kernels::qwen4_hc_stream_rmsnorm(ctx_, h_state_inout, mtp.hnorm, buf_hc_xn_, 1, H, cfg.hc_count, cfg.rms_norm_eps);
-                for (int s = 0; s < cfg.hc_count; ++s) {
-                    scratch_arena_.copy_device_to_device_async(
-                        buf_mtp_eh_ + static_cast<size_t>(s) * 2 * H,
-                        buf_mtp_tmp_, static_cast<size_t>(H) * sizeof(half_t));
-                    scratch_arena_.copy_device_to_device_async(
-                        buf_mtp_eh_ + static_cast<size_t>(s) * 2 * H + H,
-                        buf_hc_xn_ + static_cast<size_t>(s) * H, static_cast<size_t>(H) * sizeof(half_t));
-                }
+                kernels::qwen4_mtp_eh_concat(ctx_, buf_mtp_tmp_, buf_hc_xn_, buf_mtp_eh_, H, cfg.hc_count);
                 kernels::linear_forward(ctx_, buf_mtp_eh_, mtp.eh_proj, nullptr, buf_hc_R_, cfg.hc_count);
             }
             run_layer_weights(mtp.layer, -1, mtp_kv_layer_idx_, mtp_pos, 1, dev_pos, nullptr, nullptr);
-            scratch_arena_.copy_device_to_device_async(h_state_inout, buf_hc_R_, hc_dim * sizeof(half_t));
+            kernels::copy_half_device(ctx_, h_state_inout, buf_hc_R_, hc_dim);
 
             {
                 ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::OUTPUT_HC);
@@ -2927,7 +3035,7 @@ int32_t QwenEngine::mtp_draft_next(int32_t token_id, int mtp_pos, half_t* h_stat
                 kernels::linear_forward(ctx_, buf_mtp_eh_, mtp.eh_proj, nullptr, buf_x_, 1);
             }
             run_layer_weights(mtp.layer, -1, mtp_kv_layer_idx_, mtp_pos, 1, dev_pos, nullptr, nullptr);
-            scratch_arena_.copy_device_to_device_async(h_state_inout, buf_x_, static_cast<size_t>(H) * sizeof(half_t));
+            kernels::copy_half_device(ctx_, h_state_inout, buf_x_, static_cast<size_t>(H));
             {
                 ScopedDiagOp _t(ops_diag, ctx_, diag_report_, diag_phase_, DiagOp::OUTPUT_HC);
                 const half_t* out_nw = mtp.output_norm ? mtp.output_norm : weights_.final_norm;
@@ -3044,17 +3152,10 @@ std::vector<int32_t> QwenEngine::mtp_draft_k(int32_t first_token_id, int start_p
                 const size_t hc_dim = static_cast<size_t>(cfg.hc_count) * H;
                 kernels::fused_rmsnorm(ctx_, buf_mtp_tmp_, mtp.enorm, buf_mtp_tmp_, nullptr, nullptr, 1, H, cfg.rms_norm_eps, false);
                 kernels::qwen4_hc_stream_rmsnorm(ctx_, h_state_inout, mtp.hnorm, buf_hc_xn_, 1, H, cfg.hc_count, cfg.rms_norm_eps);
-                for (int s = 0; s < cfg.hc_count; ++s) {
-                    scratch_arena_.copy_device_to_device_async(
-                        buf_mtp_eh_ + static_cast<size_t>(s) * 2 * H,
-                        buf_mtp_tmp_, static_cast<size_t>(H) * sizeof(half_t));
-                    scratch_arena_.copy_device_to_device_async(
-                        buf_mtp_eh_ + static_cast<size_t>(s) * 2 * H + H,
-                        buf_hc_xn_ + static_cast<size_t>(s) * H, static_cast<size_t>(H) * sizeof(half_t));
-                }
+                kernels::qwen4_mtp_eh_concat(ctx_, buf_mtp_tmp_, buf_hc_xn_, buf_mtp_eh_, H, cfg.hc_count);
                 kernels::linear_forward(ctx_, buf_mtp_eh_, mtp.eh_proj, nullptr, buf_hc_R_, cfg.hc_count);
                 run_layer_weights(mtp.layer, -1, mtp_kv_layer_idx_, start_pos + d, 1, dev_pos, nullptr, nullptr);
-                scratch_arena_.copy_device_to_device_async(h_state_inout, buf_hc_R_, hc_dim * sizeof(half_t));
+                kernels::copy_half_device(ctx_, h_state_inout, buf_hc_R_, hc_dim);
                 if (mtp.has_hc_head) {
                     kernels::qwen4_hc_stream_rmsnorm(ctx_, buf_hc_R_, mtp.hc_head_norm, buf_hc_xn_, 1, H, cfg.hc_count, cfg.rms_norm_eps);
                     kernels::linear_forward(ctx_, buf_hc_xn_, mtp.hc_head_down, nullptr, buf_hc_lo_, 1);
@@ -3069,7 +3170,7 @@ std::vector<int32_t> QwenEngine::mtp_draft_k(int32_t first_token_id, int start_p
                 kernels::fused_rmsnorm(ctx_, h_state_inout, mtp.hnorm, buf_mtp_eh_ + H, nullptr, nullptr, 1, H, cfg.rms_norm_eps, cfg.zero_centered_norm);
                 kernels::linear_forward(ctx_, buf_mtp_eh_, mtp.eh_proj, nullptr, buf_x_, 1);
                 run_layer_weights(mtp.layer, -1, mtp_kv_layer_idx_, start_pos + d, 1, dev_pos, nullptr, nullptr);
-                scratch_arena_.copy_device_to_device_async(h_state_inout, buf_x_, static_cast<size_t>(H) * sizeof(half_t));
+                kernels::copy_half_device(ctx_, h_state_inout, buf_x_, static_cast<size_t>(H));
                 const half_t* out_nw = mtp.output_norm ? mtp.output_norm : weights_.final_norm;
                 kernels::fused_rmsnorm(ctx_, buf_x_, out_nw, buf_x_norm_, nullptr, nullptr, 1, H, cfg.rms_norm_eps, cfg.zero_centered_norm);
             } else {

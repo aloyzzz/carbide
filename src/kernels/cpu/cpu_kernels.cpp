@@ -657,6 +657,22 @@ void gqa_attention_forward(
     }
 }
 
+void moe_router_gemv_topk(
+    ExecContext& ctx,
+    const half_t* X_norm,
+    const PackedWeightMatrix& W_router,
+    half_t* Router_logits_scratch,
+    int32_t* topk_ids,
+    float*   topk_weights,
+    int M, int num_experts, int k_top, bool norm_topk_prob,
+    const half_t* shared_gate_inp,
+    int H) {
+    linear_forward(ctx, X_norm, W_router, nullptr, Router_logits_scratch, M);
+    moe_router_topk(ctx, Router_logits_scratch, topk_ids, topk_weights,
+                    M, num_experts, k_top, norm_topk_prob,
+                    shared_gate_inp ? X_norm : nullptr, shared_gate_inp, H);
+}
+
 void moe_router_topk(
     ExecContext& /*ctx*/,
     const half_t* Router_logits,
@@ -1283,6 +1299,27 @@ void qwen4_hc_mix(
             mixed_out[static_cast<size_t>(m) * H + d] = half_t::from_float(sum * inv_hc);
         }
     }
+}
+
+void qwen4_mtp_eh_concat(
+    ExecContext& /*ctx*/,
+    const half_t* embd_norm,
+    const half_t* h_norm,
+    half_t*       eh_out,
+    int H, int hc) {
+    for (int s = 0; s < hc; ++s) {
+        std::memcpy(eh_out + static_cast<size_t>(s) * 2 * H,     embd_norm,                          static_cast<size_t>(H) * sizeof(half_t));
+        std::memcpy(eh_out + static_cast<size_t>(s) * 2 * H + H, h_norm + static_cast<size_t>(s) * H, static_cast<size_t>(H) * sizeof(half_t));
+    }
+}
+
+void copy_half_device(
+    ExecContext& /*ctx*/,
+    half_t*       dst,
+    const half_t* src,
+    size_t        count) {
+    if (count == 0 || dst == src) return;
+    std::memcpy(dst, src, count * sizeof(half_t));
 }
 
 void qwen4_hc_write(

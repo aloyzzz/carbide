@@ -162,7 +162,8 @@ private:
                             const MutableDecodeArgs* dev_args = nullptr);
     void run_verify_body(int start_pos, int M, const int32_t* dev_start_pos,
                          const uint32_t* gdn_src_slots, const uint32_t* gdn_dst_slots,
-                         bool gpu_argmax = false);
+                         bool gpu_argmax = false, int layer_beg = 0, int layer_end = -1,
+                         bool run_head = true);
     std::vector<int32_t> forward_batch_sampled(
         const std::vector<int32_t>& tokens, int start_pos,
         const SamplingConfig& sampling, uint64_t& rng_state,
@@ -187,6 +188,8 @@ private:
     DecodeGraphCapture decode_graph_;
     static constexpr int VERIFY_GRAPH_CACHE_MAX = 8; // independent captured graphs for M=1..8
     std::array<DecodeGraphCapture, VERIFY_GRAPH_CACHE_MAX + 1> verify_graphs_;
+    std::array<DecodeGraphCapture, VERIFY_GRAPH_CACHE_MAX + 1> verify_pre_ple_graphs_;
+    int first_ple_layer_ = -1;
     DecodeGraphCapture mtp_draft_graph_;
     std::array<DecodeGraphCapture, VERIFY_GRAPH_CACHE_MAX> mtp_draft_k_graphs_;
     MoEBatchedScratch  moe_batched_scratch_;
@@ -266,7 +269,11 @@ private:
         half_t   vals[128];
     };
     std::vector<PLECacheEntry> ple_row_cache_;
-    // Persistent PLE prefetch worker (uses 1M-slot ple_row_cache_ with zero thread-spawn overhead!)
+    static constexpr int PLE_CACHE_STRIPES = 128;
+    std::array<std::mutex, PLE_CACHE_STRIPES> ple_cache_locks_;
+    // Persistent 8-thread PLE worker pool (parallel IQ4_NL lookup + dequant for verify & prefill)
+    static constexpr int PLE_POOL_THREADS = 8;
+    static constexpr int PLE_QUEUE_CAP    = 512;
     struct PLEJob {
         int32_t tok = 0, prev0 = -1, prev1 = -1;
         half_t* dst = nullptr;
@@ -274,11 +281,12 @@ private:
     void start_ple_worker();
     void stop_ple_worker();
     void drain_ple_worker();
-    std::thread                        ple_worker_;
+    std::array<std::thread, PLE_POOL_THREADS> ple_workers_;
+    bool                               ple_pool_started_ = false;
     std::mutex                         ple_mu_;
     std::condition_variable            ple_cv_in_;
     std::condition_variable            ple_cv_done_;
-    std::array<PLEJob, MAX_VERIFY_SPEC> ple_jobs_{};
+    std::array<PLEJob, PLE_QUEUE_CAP>  ple_jobs_{};
     int                                ple_jobs_head_ = 0;
     int                                ple_jobs_tail_ = 0;
     int                                ple_jobs_queued_ = 0;

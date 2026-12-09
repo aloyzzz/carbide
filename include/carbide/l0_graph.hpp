@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <iostream>
 
 #ifdef CARBIDE_USE_SYCL
 #include <sycl/sycl.hpp>
@@ -87,6 +88,11 @@ public:
                 graph.finalize());
             captured_ = true;
             return true;
+        } catch (const std::exception& e) {
+            std::cerr << "[carbide] GraphCapture exception: " << e.what() << std::endl;
+            captured_ = false;
+            exec_graph_.reset();
+            return false;
         } catch (...) {
             captured_ = false;
             exec_graph_.reset();

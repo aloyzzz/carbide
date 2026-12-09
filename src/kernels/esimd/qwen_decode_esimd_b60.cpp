@@ -767,54 +767,112 @@ void launch_qwen_w4a16_decode_nosplit_batch_argmax_b60(
             const size_t row_g_base = static_cast<size_t>(n_tile) * g_tiles;
 
             if constexpr (GROUP_SIZE == 32) {
-                simd<float, 16>    sc_cur, szp_cur;
-                load_w4_group_meta(Scales, Szps, Meta_u8, n_tile, g_tiles, 0, sc_cur, szp_cur);
-                simd<uint8_t, 256> raw_cur = load_stream<uint8_t, 256, 64>(W_packed + row_k_base * 128);
-                for (int g = 0; g < g_tiles; ++g) {
-                    simd<float, 16>    sc_next, szp_next;
-                    simd<uint8_t, 256> raw_next;
-                    if (g + 1 < g_tiles) {
-                        load_w4_group_meta(Scales, Szps, Meta_u8, n_tile, g_tiles, g + 1, sc_next, szp_next);
-                        raw_next = load_stream<uint8_t, 256, 64>(W_packed + (row_k_base + (g + 1) * 2) * 128);
-                    }
-                    simd<float, 32> xp0 = load_cached<sycl::half, 32, 64>(X + g * 32);
-                    simd<float, 32> xp1(0.0f), xp2(0.0f), xp3(0.0f), xp4(0.0f), xp5(0.0f);
-                    if (M > 1) xp1 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(1) * K + g * 32);
-                    if (M > 2) xp2 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(2) * K + g * 32);
-                    if (M > 3) xp3 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(3) * K + g * 32);
-                    if (M > 4) xp4 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(4) * K + g * 32);
-                    if (M > 5) xp5 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(5) * K + g * 32);
+                if (Meta_u8 != nullptr && (g_tiles & 7) == 0) {
+                    const size_t sb_tiles = static_cast<size_t>(g_tiles >> 3);
+                    for (int sb = 0; sb < (g_tiles >> 3); ++sb) {
+                        const size_t sb_off = (static_cast<size_t>(n_tile) * sb_tiles + static_cast<size_t>(sb)) * 16;
+                        const int g_base = sb * 8;
+                        simd<float, 16>    d_sb    = load_stream<sycl::half, 16, 32>(Scales  + sb_off);
+                        simd<float, 16>    dmin_sb = load_stream<sycl::half, 16, 32>(Szps    + sb_off);
+                        simd<uint8_t, 256> mq_sb   = load_stream<uint8_t, 256, 64>(Meta_u8 + (static_cast<size_t>(n_tile) * g_tiles + g_base) * 32);
+                        simd<uint8_t, 256> raw_cur = load_stream<uint8_t, 256, 64>(W_packed + (row_k_base + g_base * 2) * 128);
+                        #pragma unroll
+                        for (int sub = 0; sub < 8; ++sub) {
+                            const int g = g_base + sub;
+                            simd<uint8_t, 256> raw_next;
+                            if (sub + 1 < 8) {
+                                raw_next = load_stream<uint8_t, 256, 64>(W_packed + (row_k_base + (g + 1) * 2) * 128);
+                            }
+                            simd<float, 16> sc_cur  = d_sb    * simd<float, 16>(mq_sb.select<16, 1>(sub * 32));
+                            simd<float, 16> szp_cur = dmin_sb * simd<float, 16>(mq_sb.select<16, 1>(sub * 32 + 16));
+                            simd<float, 32> xp0 = load_cached<sycl::half, 32, 64>(X + g * 32);
+                            simd<float, 32> xp1(0.0f), xp2(0.0f), xp3(0.0f), xp4(0.0f), xp5(0.0f);
+                            if (M > 1) xp1 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(1) * K + g * 32);
+                            if (M > 2) xp2 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(2) * K + g * 32);
+                            if (M > 3) xp3 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(3) * K + g * 32);
+                            if (M > 4) xp4 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(4) * K + g * 32);
+                            if (M > 5) xp5 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(5) * K + g * 32);
 
-                    float xs0 = sycl::ext::intel::esimd::reduce<float>(xp0, std::plus<>{});
-                    float xs1 = (M > 1) ? sycl::ext::intel::esimd::reduce<float>(xp1, std::plus<>{}) : 0.0f;
-                    float xs2 = (M > 2) ? sycl::ext::intel::esimd::reduce<float>(xp2, std::plus<>{}) : 0.0f;
-                    float xs3 = (M > 3) ? sycl::ext::intel::esimd::reduce<float>(xp3, std::plus<>{}) : 0.0f;
-                    float xs4 = (M > 4) ? sycl::ext::intel::esimd::reduce<float>(xp4, std::plus<>{}) : 0.0f;
-                    float xs5 = (M > 5) ? sycl::ext::intel::esimd::reduce<float>(xp5, std::plus<>{}) : 0.0f;
+                            float xs0 = sycl::ext::intel::esimd::reduce<float>(xp0, std::plus<>{});
+                            float xs1 = (M > 1) ? sycl::ext::intel::esimd::reduce<float>(xp1, std::plus<>{}) : 0.0f;
+                            float xs2 = (M > 2) ? sycl::ext::intel::esimd::reduce<float>(xp2, std::plus<>{}) : 0.0f;
+                            float xs3 = (M > 3) ? sycl::ext::intel::esimd::reduce<float>(xp3, std::plus<>{}) : 0.0f;
+                            float xs4 = (M > 4) ? sycl::ext::intel::esimd::reduce<float>(xp4, std::plus<>{}) : 0.0f;
+                            float xs5 = (M > 5) ? sycl::ext::intel::esimd::reduce<float>(xp5, std::plus<>{}) : 0.0f;
 
-                    simd<float, 16> q0(0.0f), q1(0.0f), q2(0.0f), q3(0.0f), q4(0.0f), q5(0.0f);
-                    #pragma unroll
-                    for (int d = 0; d < 16; ++d) {
-                        simd<uint8_t, 16> packed = raw_cur.select<16, 1>(d * 16);
-                        simd<float, 16> we = simd<float, 16>(packed & 0x0F);
-                        simd<float, 16> wo = simd<float, 16>(packed >> 4);
-                        float e0 = xp0[2 * d], o0 = xp0[2 * d + 1];
-                        q0 += e0 * we + o0 * wo;
-                        if (M > 1) { float e1 = xp1[2 * d], o1 = xp1[2 * d + 1]; q1 += e1 * we + o1 * wo; }
-                        if (M > 2) { float e2 = xp2[2 * d], o2 = xp2[2 * d + 1]; q2 += e2 * we + o2 * wo; }
-                        if (M > 3) { float e3 = xp3[2 * d], o3 = xp3[2 * d + 1]; q3 += e3 * we + o3 * wo; }
-                        if (M > 4) { float e4 = xp4[2 * d], o4 = xp4[2 * d + 1]; q4 += e4 * we + o4 * wo; }
-                        if (M > 5) { float e5 = xp5[2 * d], o5 = xp5[2 * d + 1]; q5 += e5 * we + o5 * wo; }
+                            simd<float, 16> q0(0.0f), q1(0.0f), q2(0.0f), q3(0.0f), q4(0.0f), q5(0.0f);
+                            #pragma unroll
+                            for (int d = 0; d < 16; ++d) {
+                                simd<uint8_t, 16> packed = raw_cur.select<16, 1>(d * 16);
+                                simd<float, 16> we = simd<float, 16>(packed & 0x0F);
+                                simd<float, 16> wo = simd<float, 16>(packed >> 4);
+                                float e0 = xp0[2 * d], o0 = xp0[2 * d + 1];
+                                q0 += e0 * we + o0 * wo;
+                                if (M > 1) { float e1 = xp1[2 * d], o1 = xp1[2 * d + 1]; q1 += e1 * we + o1 * wo; }
+                                if (M > 2) { float e2 = xp2[2 * d], o2 = xp2[2 * d + 1]; q2 += e2 * we + o2 * wo; }
+                                if (M > 3) { float e3 = xp3[2 * d], o3 = xp3[2 * d + 1]; q3 += e3 * we + o3 * wo; }
+                                if (M > 4) { float e4 = xp4[2 * d], o4 = xp4[2 * d + 1]; q4 += e4 * we + o4 * wo; }
+                                if (M > 5) { float e5 = xp5[2 * d], o5 = xp5[2 * d + 1]; q5 += e5 * we + o5 * wo; }
+                            }
+                            acc0 += q0 * sc_cur + xs0 * szp_cur;
+                            if (M > 1) acc1 += q1 * sc_cur + xs1 * szp_cur;
+                            if (M > 2) acc2 += q2 * sc_cur + xs2 * szp_cur;
+                            if (M > 3) acc3 += q3 * sc_cur + xs3 * szp_cur;
+                            if (M > 4) acc4 += q4 * sc_cur + xs4 * szp_cur;
+                            if (M > 5) acc5 += q5 * sc_cur + xs5 * szp_cur;
+                            raw_cur = raw_next;
+                        }
                     }
-                    acc0 += q0 * sc_cur + xs0 * szp_cur;
-                    if (M > 1) acc1 += q1 * sc_cur + xs1 * szp_cur;
-                    if (M > 2) acc2 += q2 * sc_cur + xs2 * szp_cur;
-                    if (M > 3) acc3 += q3 * sc_cur + xs3 * szp_cur;
-                    if (M > 4) acc4 += q4 * sc_cur + xs4 * szp_cur;
-                    if (M > 5) acc5 += q5 * sc_cur + xs5 * szp_cur;
-                    sc_cur  = sc_next;
-                    szp_cur = szp_next;
-                    raw_cur = raw_next;
+                } else {
+                    simd<float, 16>    sc_cur, szp_cur;
+                    load_w4_group_meta(Scales, Szps, Meta_u8, n_tile, g_tiles, 0, sc_cur, szp_cur);
+                    simd<uint8_t, 256> raw_cur = load_stream<uint8_t, 256, 64>(W_packed + row_k_base * 128);
+                    for (int g = 0; g < g_tiles; ++g) {
+                        simd<float, 16>    sc_next, szp_next;
+                        simd<uint8_t, 256> raw_next;
+                        if (g + 1 < g_tiles) {
+                            load_w4_group_meta(Scales, Szps, Meta_u8, n_tile, g_tiles, g + 1, sc_next, szp_next);
+                            raw_next = load_stream<uint8_t, 256, 64>(W_packed + (row_k_base + (g + 1) * 2) * 128);
+                        }
+                        simd<float, 32> xp0 = load_cached<sycl::half, 32, 64>(X + g * 32);
+                        simd<float, 32> xp1(0.0f), xp2(0.0f), xp3(0.0f), xp4(0.0f), xp5(0.0f);
+                        if (M > 1) xp1 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(1) * K + g * 32);
+                        if (M > 2) xp2 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(2) * K + g * 32);
+                        if (M > 3) xp3 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(3) * K + g * 32);
+                        if (M > 4) xp4 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(4) * K + g * 32);
+                        if (M > 5) xp5 = load_cached<sycl::half, 32, 64>(X + static_cast<size_t>(5) * K + g * 32);
+
+                        float xs0 = sycl::ext::intel::esimd::reduce<float>(xp0, std::plus<>{});
+                        float xs1 = (M > 1) ? sycl::ext::intel::esimd::reduce<float>(xp1, std::plus<>{}) : 0.0f;
+                        float xs2 = (M > 2) ? sycl::ext::intel::esimd::reduce<float>(xp2, std::plus<>{}) : 0.0f;
+                        float xs3 = (M > 3) ? sycl::ext::intel::esimd::reduce<float>(xp3, std::plus<>{}) : 0.0f;
+                        float xs4 = (M > 4) ? sycl::ext::intel::esimd::reduce<float>(xp4, std::plus<>{}) : 0.0f;
+                        float xs5 = (M > 5) ? sycl::ext::intel::esimd::reduce<float>(xp5, std::plus<>{}) : 0.0f;
+
+                        simd<float, 16> q0(0.0f), q1(0.0f), q2(0.0f), q3(0.0f), q4(0.0f), q5(0.0f);
+                        #pragma unroll
+                        for (int d = 0; d < 16; ++d) {
+                            simd<uint8_t, 16> packed = raw_cur.select<16, 1>(d * 16);
+                            simd<float, 16> we = simd<float, 16>(packed & 0x0F);
+                            simd<float, 16> wo = simd<float, 16>(packed >> 4);
+                            float e0 = xp0[2 * d], o0 = xp0[2 * d + 1];
+                            q0 += e0 * we + o0 * wo;
+                            if (M > 1) { float e1 = xp1[2 * d], o1 = xp1[2 * d + 1]; q1 += e1 * we + o1 * wo; }
+                            if (M > 2) { float e2 = xp2[2 * d], o2 = xp2[2 * d + 1]; q2 += e2 * we + o2 * wo; }
+                            if (M > 3) { float e3 = xp3[2 * d], o3 = xp3[2 * d + 1]; q3 += e3 * we + o3 * wo; }
+                            if (M > 4) { float e4 = xp4[2 * d], o4 = xp4[2 * d + 1]; q4 += e4 * we + o4 * wo; }
+                            if (M > 5) { float e5 = xp5[2 * d], o5 = xp5[2 * d + 1]; q5 += e5 * we + o5 * wo; }
+                        }
+                        acc0 += q0 * sc_cur + xs0 * szp_cur;
+                        if (M > 1) acc1 += q1 * sc_cur + xs1 * szp_cur;
+                        if (M > 2) acc2 += q2 * sc_cur + xs2 * szp_cur;
+                        if (M > 3) acc3 += q3 * sc_cur + xs3 * szp_cur;
+                        if (M > 4) acc4 += q4 * sc_cur + xs4 * szp_cur;
+                        if (M > 5) acc5 += q5 * sc_cur + xs5 * szp_cur;
+                        sc_cur  = sc_next;
+                        szp_cur = szp_next;
+                        raw_cur = raw_next;
+                    }
                 }
             } else {
                 for (int g = 0; g < g_tiles; ++g) {
@@ -1504,6 +1562,132 @@ void launch_qwen_f16_smallm_splitk_b60(
 // 16 threads/token: loads logits ONCE into registers, parallel shared-gate dot,
 // parallel 16-way SLM top-k selection (~2 us/layer vs 700 us scalar!).
 // ============================================================================
+// ============================================================================
+// Fused F16 MoE Router GEMV + Softmax + Top-K + Shared-Expert Gate (1 launch!)
+// For M <= 8, num_experts in {128, 256}, H % 32 == 0:
+// WG = 64 threads per token (4 experts/thread for E=256, 2 for E=128).
+// Vectorized 32-wide FP16 K-loop + SLM max/sum/top-k + shared-gate sigmoid.
+// ============================================================================
+void launch_qwen_moe_router_fused_f16_b60(
+    sycl::queue& q,
+    const sycl::half* X_norm,
+    const sycl::half* W_router_f16,
+    int32_t*          Topk_ids,
+    float*            Topk_weights,
+    int M, int num_experts, int top_k, bool norm_topk_prob,
+    const sycl::half* Shared_gate_inp,
+    int H) {
+
+    const bool has_sh_gate = (Shared_gate_inp != nullptr && H > 0);
+    const int  w_stride    = has_sh_gate ? (top_k + 1) : top_k;
+    const int  e_per_t     = num_experts / 64; // 4 for E=256, 2 for E=128
+    constexpr int WG       = 64;
+    sycl::nd_range<1> ndr(static_cast<size_t>(M) * WG, WG);
+
+    q.parallel_for(ndr, [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        // SLM: [0..255] float[64] vals, [256..511] int32[64] idxs, [512..515] win_id
+        slm_init<576>();
+        const int m   = static_cast<int>(item.get_group(0));
+        const int tid = static_cast<int>(item.get_local_id(0));
+        const sycl::half* x_row = X_norm       + static_cast<size_t>(m) * H;
+        int32_t* ids_out        = Topk_ids     + static_cast<size_t>(m) * top_k;
+        float*   w_out          = Topk_weights + static_cast<size_t>(m) * w_stride;
+        const int e_base        = tid * e_per_t;
+
+        simd<float, 32> p0(0.0f), p1(0.0f), p2(0.0f), p3(0.0f);
+        simd<float, 32> p_sh(0.0f);
+        const sycl::half* w0 = W_router_f16 + static_cast<size_t>(e_base + 0) * H;
+        const sycl::half* w1 = W_router_f16 + static_cast<size_t>(e_base + 1) * H;
+        const sycl::half* w2 = (e_per_t > 2) ? (W_router_f16 + static_cast<size_t>(e_base + 2) * H) : w0;
+        const sycl::half* w3 = (e_per_t > 3) ? (W_router_f16 + static_cast<size_t>(e_base + 3) * H) : w0;
+
+        for (int k = 0; k < H; k += 32) {
+            simd<float, 32> xv = load_cached<sycl::half, 32, 64>(x_row + k);
+            p0 += xv * simd<float, 32>(load_stream<sycl::half, 32, 64>(w0 + k));
+            p1 += xv * simd<float, 32>(load_stream<sycl::half, 32, 64>(w1 + k));
+            if (e_per_t > 2) {
+                p2 += xv * simd<float, 32>(load_stream<sycl::half, 32, 64>(w2 + k));
+                p3 += xv * simd<float, 32>(load_stream<sycl::half, 32, 64>(w3 + k));
+            }
+            if (has_sh_gate && tid == 0) {
+                p_sh += xv * simd<float, 32>(load_cached<sycl::half, 32, 64>(Shared_gate_inp + k));
+            }
+        }
+
+        float v[4];
+        v[0] = sycl::ext::intel::esimd::reduce<float>(p0, std::plus<>{});
+        v[1] = sycl::ext::intel::esimd::reduce<float>(p1, std::plus<>{});
+        v[2] = (e_per_t > 2) ? sycl::ext::intel::esimd::reduce<float>(p2, std::plus<>{}) : -1e30f;
+        v[3] = (e_per_t > 3) ? sycl::ext::intel::esimd::reduce<float>(p3, std::plus<>{}) : -1e30f;
+
+        // 1. Parallel max across 64 threads
+        float lmax = v[0];
+        if (v[1] > lmax) lmax = v[1];
+        if (e_per_t > 2 && v[2] > lmax) lmax = v[2];
+        if (e_per_t > 3 && v[3] > lmax) lmax = v[3];
+        slm_scatter<float, 1>(simd<uint32_t, 1>(static_cast<uint32_t>(tid) * 4), simd<float, 1>(lmax));
+        barrier();
+        simd<float, 64> all_max = slm_block_load<float, 64>(0);
+        float max_l = hmax<float>(all_max);
+
+        // 2. Parallel exp & sum across 64 threads
+        float lsum = sycl::exp(v[0] - max_l) + sycl::exp(v[1] - max_l);
+        if (e_per_t > 2) lsum += sycl::exp(v[2] - max_l);
+        if (e_per_t > 3) lsum += sycl::exp(v[3] - max_l);
+        slm_scatter<float, 1>(simd<uint32_t, 1>(static_cast<uint32_t>(tid) * 4), simd<float, 1>(lsum));
+        barrier();
+        float inv_sum = 1.0f / sycl::ext::intel::esimd::reduce<float>(slm_block_load<float, 64>(0), std::plus<>{});
+
+        // 3. Parallel top-k selection in registers + SLM
+        float cur_v[4] = {v[0], v[1], v[2], v[3]};
+        float topk_sum = 0.0f;
+        float picked_probs[16];
+        for (int k = 0; k < top_k; ++k) {
+            float my_best = cur_v[0];
+            int32_t my_idx = e_base;
+            if (cur_v[1] > my_best) { my_best = cur_v[1]; my_idx = e_base + 1; }
+            if (e_per_t > 2 && cur_v[2] > my_best) { my_best = cur_v[2]; my_idx = e_base + 2; }
+            if (e_per_t > 3 && cur_v[3] > my_best) { my_best = cur_v[3]; my_idx = e_base + 3; }
+
+            slm_scatter<float, 1>(simd<uint32_t, 1>(static_cast<uint32_t>(tid) * 4), simd<float, 1>(my_best));
+            slm_scatter<int32_t, 1>(simd<uint32_t, 1>(256u + static_cast<uint32_t>(tid) * 4), simd<int32_t, 1>(my_idx));
+            barrier();
+
+            if (tid == 0) {
+                simd<float, 64>   vals = slm_block_load<float, 64>(0);
+                simd<int32_t, 64> idxs = slm_block_load<int32_t, 64>(256);
+                float g_best = -1e30f;
+                int32_t g_id = 0;
+                for (int t = 0; t < 64; ++t) {
+                    float vt = vals[t];
+                    if (vt > g_best) { g_best = vt; g_id = idxs[t]; }
+                }
+                ids_out[k] = g_id;
+                float prob = sycl::exp(g_best - max_l) * inv_sum;
+                picked_probs[k] = prob;
+                topk_sum += prob;
+                slm_scatter<int32_t, 1>(simd<uint32_t, 1>(512u), simd<int32_t, 1>(g_id));
+            }
+            barrier();
+            int32_t win_id = slm_gather<int32_t, 1>(simd<uint32_t, 1>(512u))[0];
+            if (win_id >= e_base && win_id < e_base + e_per_t) {
+                cur_v[win_id - e_base] = -1e30f;
+            }
+        }
+
+        if (tid == 0) {
+            float inv_topk = (norm_topk_prob && topk_sum > 0.0f) ? (1.0f / topk_sum) : 1.0f;
+            for (int k = 0; k < top_k; ++k) {
+                w_out[k] = picked_probs[k] * inv_topk;
+            }
+            if (has_sh_gate) {
+                float sh_dot = sycl::ext::intel::esimd::reduce<float>(p_sh, std::plus<>{});
+                w_out[top_k] = 1.0f / (1.0f + sycl::exp(-sh_dot));
+            }
+        }
+    });
+}
+
 void launch_qwen_moe_router_topk_b60(
     sycl::queue& q,
     const sycl::half* Router_logits,

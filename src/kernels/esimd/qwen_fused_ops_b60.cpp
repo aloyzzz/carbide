@@ -1067,6 +1067,23 @@ void moe_router_topk(
         reinterpret_cast<const sycl::half*>(shared_gate_inp), H);
 }
 
+void moe_router_gemv_topk(
+    ExecContext& ctx,
+    const half_t* X_norm,
+    const PackedWeightMatrix& W_router,
+    half_t* Router_logits_scratch,
+    int32_t* topk_ids,
+    float*   topk_weights,
+    int M, int num_experts, int k_top, bool norm_topk_prob,
+    const half_t* shared_gate_inp,
+    int H) {
+
+    linear_forward(ctx, X_norm, W_router, nullptr, Router_logits_scratch, M);
+    moe_router_topk(ctx, Router_logits_scratch, topk_ids, topk_weights,
+                    M, num_experts, k_top, norm_topk_prob,
+                    shared_gate_inp ? X_norm : nullptr, shared_gate_inp, H);
+}
+
 void moe_grouped_decode_forward(
     ExecContext& ctx,
     const half_t* X_norm,
@@ -1824,6 +1841,37 @@ void qwen4_hc_mix(
     });
 }
 
+void qwen4_mtp_eh_concat(
+    ExecContext& ctx,
+    const half_t* embd_norm,
+    const half_t* h_norm,
+    half_t*       eh_out,
+    int H, int hc) {
+    sycl::queue& q = *ctx.queue;
+    const auto* e_h = reinterpret_cast<const sycl::half*>(embd_norm);
+    const auto* h_h = reinterpret_cast<const sycl::half*>(h_norm);
+    auto*       o_h = reinterpret_cast<sycl::half*>(eh_out);
+    q.parallel_for(sycl::range<2>(hc, 2 * H), [=](sycl::item<2> idx) {
+        const int s = static_cast<int>(idx.get_id(0));
+        const int k = static_cast<int>(idx.get_id(1));
+        o_h[static_cast<size_t>(s) * 2 * H + k] = (k < H) ? e_h[k] : h_h[static_cast<size_t>(s) * H + (k - H)];
+    });
+}
+
+void copy_half_device(
+    ExecContext& ctx,
+    half_t*       dst,
+    const half_t* src,
+    size_t        count) {
+    if (count == 0 || dst == src) return;
+    sycl::queue& q = *ctx.queue;
+    auto*       d_h = reinterpret_cast<sycl::half*>(dst);
+    const auto* s_h = reinterpret_cast<const sycl::half*>(src);
+    q.parallel_for(sycl::range<1>(count), [=](sycl::id<1> i) {
+        d_h[i] = s_h[i];
+    });
+}
+
 void qwen4_hc_write(
     ExecContext& ctx,
     half_t* R_inout,
@@ -1871,7 +1919,8 @@ void qwen4_hc_silu_up_mix(
         return;
     }
     // Generic fallback (non-Q8_0 W_up or hc != 4)
-    if (eff_stride == hc_lr) {
+    // Note: when M == 1, lo[0..hc_lr-1] is already contiguous regardless of eff_stride (graph-safe, zero malloc/wait).
+    if (eff_stride == hc_lr || M == 1) {
         qwen4_hc_silu_div(ctx, const_cast<half_t*>(lo), M, hc_lr, hc);
         linear_forward(ctx, lo, W_up, nullptr, gate_scratch, M);
     } else {

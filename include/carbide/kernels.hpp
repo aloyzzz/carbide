@@ -152,6 +152,18 @@ void moe_router_topk(
     const half_t* shared_gate_inp = nullptr,
     int H = 0);
 
+// 6b. Fused F16 MoE Router GEMV + Softmax + Top-K + Shared-Gate (1 launch/layer for M <= 8)
+void moe_router_gemv_topk(
+    ExecContext& ctx,
+    const half_t* X_norm,        // [M, H]
+    const PackedWeightMatrix& W_router,
+    half_t* Router_logits_scratch, // [M, num_experts] (used by fallback)
+    int32_t* topk_ids,           // [M, K_top]
+    float*   topk_weights,       // [M, K_top] or [M, K_top + 1]
+    int M, int num_experts, int k_top, bool norm_topk_prob = true,
+    const half_t* shared_gate_inp = nullptr,
+    int H = 0);
+
 // 7. Grouped MoE Decode (M = 1, Zero Host Sync: 2 grouped ESIMD launches per layer)
 void moe_grouped_decode_forward(
     ExecContext& ctx,
@@ -287,6 +299,21 @@ void qwen4_hc_write(
     const half_t* block_out,   // [M, H]
     const half_t* inject,      // [M, inj_stride] (first hc entries per token)
     int M, int H, int hc, int inj_stride);
+
+// Fused MTP [enorm(embd), hnorm(h_s)] concat for s=0..hc-1 (replaces 2*hc memcpy calls, graph-safe)
+void qwen4_mtp_eh_concat(
+    ExecContext& ctx,
+    const half_t* embd_norm,   // [H]
+    const half_t* h_norm,      // [hc * H]
+    half_t*       eh_out,      // [hc * 2 * H]
+    int H, int hc);
+
+// Graph-safe device-to-device FP16 vector copy (avoids queue.memcpy inside SYCL command_graph)
+void copy_half_device(
+    ExecContext& ctx,
+    half_t*       dst,
+    const half_t* src,
+    size_t        count);
 
 // Fused HC: silu(lo / hc) -> linear(W_up) -> sigmoid(gate) * xn -> reduce across hc -> mixed_out[H]
 // Eliminates 2 kernel launches + 16 KB intermediate gate buffer per HC block (162 launches/token)!
@@ -699,6 +726,16 @@ void launch_qwen_moe_router_topk_b60(
     const sycl::half* X_norm = nullptr,
     const sycl::half* Shared_gate_inp = nullptr,
     int H = 0);
+
+void launch_qwen_moe_router_fused_f16_b60(
+    sycl::queue& q,
+    const sycl::half* X_norm,
+    const sycl::half* W_router_f16,
+    int32_t* Topk_ids,
+    float* Topk_weights,
+    int M, int num_experts, int top_k, bool norm_topk_prob,
+    const sycl::half* Shared_gate_inp,
+    int H);
 
 template <int SPLIT_K>
 void launch_qwen_q6k_decode_splitk_b60(
