@@ -1626,10 +1626,22 @@ void QwenEngine::lookup_embeddings_to_device(const int32_t* tokens, int M, half_
         } else {
             const int nt = tok / 16, lane = tok % 16;
             const int k_tiles = K / 16, g_tiles = K / G;
+            const int sb_tiles = K / 256;
+            const bool compact_meta = (embd.data_hi != nullptr && G == 32);
             for (int k = 0; k < H; ++k) {
                 int kt = k / 16, k_in = k % 16, g = k / G;
-                float sc  = embd.scales[(static_cast<size_t>(nt) * g_tiles + g) * 16 + lane].to_float();
-                float szp = embd.szps[(static_cast<size_t>(nt) * g_tiles + g) * 16 + lane].to_float();
+                float sc, szp;
+                if (compact_meta) {
+                    int sb = g >> 3;
+                    float d    = embd.scales[(static_cast<size_t>(nt) * sb_tiles + sb) * 16 + lane].to_float();
+                    float dmin = embd.szps[(static_cast<size_t>(nt) * sb_tiles + sb) * 16 + lane].to_float();
+                    const uint8_t* mp = embd.data_hi + (static_cast<size_t>(nt) * g_tiles + g) * 32;
+                    sc  = d    * static_cast<float>(mp[lane]);
+                    szp = dmin * static_cast<float>(mp[16 + lane]);
+                } else {
+                    sc  = embd.scales[(static_cast<size_t>(nt) * g_tiles + g) * 16 + lane].to_float();
+                    szp = embd.szps[(static_cast<size_t>(nt) * g_tiles + g) * 16 + lane].to_float();
+                }
                 uint8_t b = embd.data[(static_cast<size_t>(nt) * k_tiles + kt) * 128 + (k_in / 2) * 16 + lane];
                 uint8_t w = (k_in & 1) ? (b >> 4) : (b & 0x0F);
                 dst[k] = half_t::from_float(static_cast<float>(w) * sc + szp);
