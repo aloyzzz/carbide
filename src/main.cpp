@@ -134,11 +134,11 @@ static int run_qwen4_b60_hardware_benchmark(const std::string& gguf_path) {
         tbl.group_size = 32;
         tbl.shared_bundled = true;
 
-        std::vector<const uint8_t*> gu_d(num_exp + 1), dn_d(num_exp + 1);
+        std::vector<const uint8_t*> gu_d(num_exp + 1), gu_h(num_exp + 1, nullptr), dn_d(num_exp + 1), dn_h(num_exp + 1, nullptr);
         std::vector<const carbide::half_t*> gu_s(num_exp + 1), gu_z(num_exp + 1), dn_s(num_exp + 1), dn_z(num_exp + 1);
         for (int e = 0; e <= num_exp; ++e) {
-            gu_d[e] = gu_mats[e].data; gu_s[e] = gu_mats[e].scales; gu_z[e] = gu_mats[e].szps;
-            dn_d[e] = dn_mats[e].data; dn_s[e] = dn_mats[e].scales; dn_z[e] = dn_mats[e].szps;
+            gu_d[e] = gu_mats[e].data; gu_h[e] = gu_mats[e].data_hi; gu_s[e] = gu_mats[e].scales; gu_z[e] = gu_mats[e].szps;
+            dn_d[e] = dn_mats[e].data; dn_h[e] = dn_mats[e].data_hi; dn_s[e] = dn_mats[e].scales; dn_z[e] = dn_mats[e].szps;
         }
         auto upload_ptrs = [&](auto& vec) {
             using P = typename std::decay_t<decltype(vec)>::value_type;
@@ -146,8 +146,10 @@ static int run_qwen4_b60_hardware_benchmark(const std::string& gguf_path) {
             arena.copy_from_host(dst, vec.data(), vec.size() * sizeof(P));
             return dst;
         };
-        tbl.gu_data = upload_ptrs(gu_d); tbl.gu_scales = upload_ptrs(gu_s); tbl.gu_szps = upload_ptrs(gu_z);
-        tbl.dn_data = upload_ptrs(dn_d); tbl.dn_scales = upload_ptrs(dn_s); tbl.dn_szps = upload_ptrs(dn_z);
+        tbl.gu_data = upload_ptrs(gu_d); tbl.gu_hi = gu_h[0] ? upload_ptrs(gu_h) : nullptr; tbl.gu_scales = upload_ptrs(gu_s); tbl.gu_szps = upload_ptrs(gu_z);
+        tbl.dn_data = upload_ptrs(dn_d); tbl.dn_hi = dn_h[0] ? upload_ptrs(dn_h) : nullptr; tbl.dn_scales = upload_ptrs(dn_s); tbl.dn_szps = upload_ptrs(dn_z);
+        tbl.sh_gu_data = gu_mats[num_exp].data; tbl.sh_gu_hi = gu_mats[num_exp].data_hi; tbl.sh_gu_scales = gu_mats[num_exp].scales; tbl.sh_gu_szps = gu_mats[num_exp].szps;
+        tbl.sh_dn_data = dn_mats[num_exp].data; tbl.sh_dn_hi = dn_mats[num_exp].data_hi; tbl.sh_dn_scales = dn_mats[num_exp].scales; tbl.sh_dn_szps = dn_mats[num_exp].szps;
 
         auto* X    = arena.alloc<carbide::half_t>(H);
         auto* Mid  = arena.alloc<carbide::half_t>((top_k + 1) * N_ff);

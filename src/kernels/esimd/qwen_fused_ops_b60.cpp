@@ -48,25 +48,63 @@ void linear_forward(
     auto*       C_h   = reinterpret_cast<sycl::half*>(C_out);
 
     if (W.format == QuantFormat::W4_B60_VNNI2_G32) {
-        if (M == 1 && W.N >= 16384) {
-            launch_qwen_w4a16_decode_nosplit_b60<32>(q, A_h, W.data, Sc_h, Szp_h, B_h, R_h, C_h, W.N, W.K);
+        if (M == 1 && W.N >= 8192) {
+            launch_qwen_w4a16_decode_nosplit_b60<32>(q, A_h, W.data, Sc_h, Szp_h, B_h, R_h, C_h, W.N, W.K, W.data_hi);
+        } else if (M >= 2 && M <= 6 && W.N >= 16384) {
+            launch_qwen_w4a16_decode_nosplit_batch_b60<32>(q, A_h, W.data, Sc_h, Szp_h, B_h, R_h, C_h, M, W.N, W.K, W.data_hi);
         } else if (M == 1) {
             int sk = select_split_k(W.N, W.K, 32);
             if (sk == 16) {
-                launch_qwen_w4a16_decode_splitk_b60<16, 32>(q, A_h, W.data, Sc_h, Szp_h, B_h, R_h, C_h, W.N, W.K);
+                launch_qwen_w4a16_decode_splitk_b60<16, 32>(q, A_h, W.data, Sc_h, Szp_h, B_h, R_h, C_h, W.N, W.K, W.data_hi);
             } else if (sk == 4) {
-                launch_qwen_w4a16_decode_splitk_b60<4, 32>(q, A_h, W.data, Sc_h, Szp_h, B_h, R_h, C_h, W.N, W.K);
+                launch_qwen_w4a16_decode_splitk_b60<4, 32>(q, A_h, W.data, Sc_h, Szp_h, B_h, R_h, C_h, W.N, W.K, W.data_hi);
+            } else if (sk == 2) {
+                launch_qwen_w4a16_decode_splitk_b60<2, 32>(q, A_h, W.data, Sc_h, Szp_h, B_h, R_h, C_h, W.N, W.K, W.data_hi);
+            } else if (sk == 1) {
+                launch_qwen_w4a16_decode_nosplit_b60<32>(q, A_h, W.data, Sc_h, Szp_h, B_h, R_h, C_h, W.N, W.K, W.data_hi);
             } else {
-                launch_qwen_w4a16_decode_splitk_b60<8, 32>(q, A_h, W.data, Sc_h, Szp_h, B_h, R_h, C_h, W.N, W.K);
+                launch_qwen_w4a16_decode_splitk_b60<8, 32>(q, A_h, W.data, Sc_h, Szp_h, B_h, R_h, C_h, W.N, W.K, W.data_hi);
             }
+        } else if (M >= 32 && ctx.use_w4a8_prefill && (W.K % 32 == 0) && (W.N % 32 == 0) &&
+                   ctx.w4a8_a_i8 != nullptr && ctx.w4a8_a_sc != nullptr &&
+                   static_cast<size_t>(M) * W.K <= ctx.w4a8_cap_elems && M <= ctx.w4a8_cap_rows) {
+            // Dynamic per-token INT8 activation quant + on-the-fly W4_VNNI2 -> s8 DPAS (197 INT8 TOPS!)
+            int8_t* a_i8 = ctx.w4a8_a_i8;
+            float*  a_sc = ctx.w4a8_a_sc;
+            const int K = W.K;
+            q.parallel_for(sycl::range<1>(M), [=](sycl::item<1> idx) SYCL_ESIMD_KERNEL {
+                int m = static_cast<int>(idx.get_id(0));
+                const sycl::half* row = A_h + static_cast<size_t>(m) * K;
+                float amax = 0.0f;
+                for (int k = 0; k < K; k += 16) {
+                    simd<float, 16> v = block_load<sycl::half, 16>(row + k);
+                    float lm = hmax<float>(abs(v));
+                    if (lm > amax) amax = lm;
+                }
+                float sc = (amax > 1e-8f) ? (amax / 127.0f) : 1.0f;
+                float inv_sc = 1.0f / sc;
+                a_sc[m] = sc;
+                int8_t* dst = a_i8 + static_cast<size_t>(m) * K;
+                for (int k = 0; k < K; k += 16) {
+                    simd<float, 16> v = block_load<sycl::half, 16>(row + k);
+                    simd<int32_t, 16> qi = convert<int32_t>(v * inv_sc);
+                    qi = max(min(qi, 127), -127);
+                    block_store<int8_t, 16>(dst + k, convert<int8_t>(qi));
+                }
+            });
+            launch_qwen_w4a16_as_w4a8_prefill_b60(q, a_i8, a_sc, W.data, Sc_h, Szp_h, B_h, R_h, C_h, M, W.N, W.K, W.data_hi);
         } else {
-            launch_qwen_w4a16_gemm_b60<32>(q, A_h, W.data, Sc_h, Szp_h, B_h, R_h, C_h, M, W.N, W.K);
+            launch_qwen_w4a16_gemm_b60<32>(q, A_h, W.data, Sc_h, Szp_h, B_h, R_h, C_h, M, W.N, W.K, W.data_hi);
         }
         return;
     }
 
     if (W.format == QuantFormat::W4_B60_VNNI2_G128) {
-        if (M == 1) {
+        if (M == 1 && W.N >= 16384) {
+            launch_qwen_w4a16_decode_nosplit_b60<128>(q, A_h, W.data, Sc_h, Szp_h, B_h, R_h, C_h, W.N, W.K);
+        } else if (M >= 2 && M <= 6 && W.N >= 16384) {
+            launch_qwen_w4a16_decode_nosplit_batch_b60<128>(q, A_h, W.data, Sc_h, Szp_h, B_h, R_h, C_h, M, W.N, W.K);
+        } else if (M == 1) {
             launch_qwen_w4a16_decode_splitk_b60<8, 128>(q, A_h, W.data, Sc_h, Szp_h, B_h, R_h, C_h, W.N, W.K);
         } else {
             launch_qwen_w4a16_gemm_b60<128>(q, A_h, W.data, Sc_h, Szp_h, B_h, R_h, C_h, M, W.N, W.K);
@@ -160,9 +198,17 @@ void linear_forward(
     // M==1: Split-K=8; 2<=M<=8: 128-GRF Small-M Split-K=8 (fixes narrow-N XVE starvation!); M>8: 4-row 64B-burst!
     const auto* W_h = reinterpret_cast<const sycl::half*>(W.data);
     if (M == 1) {
-        launch_qwen_f16_decode_splitk_b60<8>(q, A_h, W_h, B_h, R_h, C_h, W.N, W.K);
+        if (W.N <= 64 && W.K >= 1024 && (W.K % 32 == 0)) {
+            launch_qwen_f16_decode_splitk_b60<16>(q, A_h, W_h, B_h, R_h, C_h, W.N, W.K);
+        } else {
+            launch_qwen_f16_decode_splitk_b60<8>(q, A_h, W_h, B_h, R_h, C_h, W.N, W.K);
+        }
     } else if (M <= 8 && (W.K % 32 == 0)) {
-        launch_qwen_f16_smallm_splitk_b60<8>(q, A_h, W_h, B_h, R_h, C_h, M, W.N, W.K);
+        if (W.N <= 64 && W.K >= 1024) {
+            launch_qwen_f16_smallm_splitk_b60<16>(q, A_h, W_h, B_h, R_h, C_h, M, W.N, W.K);
+        } else {
+            launch_qwen_f16_smallm_splitk_b60<8>(q, A_h, W_h, B_h, R_h, C_h, M, W.N, W.K);
+        }
     } else if ((W.K % 32 == 0)) {
         const int N = W.N, K = W.K;
         const int m_blks = (M + 3) / 4;
@@ -238,13 +284,13 @@ void fused_swiglu_forward(
 
     if (M == 1) {
         if (W_gu.group_size == 32) {
-            launch_qwen_w4a16_fused_swiglu_decode_b60<8, 32>(q, X_h, W_gu.data, Sc_h, Szp_h, Y_h, W_gu.N, W_gu.K);
+            launch_qwen_w4a16_fused_swiglu_decode_b60<8, 32>(q, X_h, W_gu.data, Sc_h, Szp_h, Y_h, W_gu.N, W_gu.K, W_gu.data_hi);
         } else {
-            launch_qwen_w4a16_fused_swiglu_decode_b60<8, 128>(q, X_h, W_gu.data, Sc_h, Szp_h, Y_h, W_gu.N, W_gu.K);
+            launch_qwen_w4a16_fused_swiglu_decode_b60<8, 128>(q, X_h, W_gu.data, Sc_h, Szp_h, Y_h, W_gu.N, W_gu.K, W_gu.data_hi);
         }
     } else {
         if (W_gu.group_size == 32) {
-            launch_qwen_w4a16_fused_swiglu_gemm_b60<32>(q, X_h, W_gu.data, Sc_h, Szp_h, Y_h, M, W_gu.N, W_gu.K);
+            launch_qwen_w4a16_fused_swiglu_gemm_b60<32>(q, X_h, W_gu.data, Sc_h, Szp_h, Y_h, M, W_gu.N, W_gu.K, W_gu.data_hi);
         } else {
             launch_qwen_w4a16_fused_swiglu_gemm_b60<128>(q, X_h, W_gu.data, Sc_h, Szp_h, Y_h, M, W_gu.N, W_gu.K);
         }
@@ -616,7 +662,10 @@ void gqa_attention_forward(
     half_t* O_out,
     const QwenModelConfig& cfg,
     int q_row_stride,
-    const int32_t* dev_start_pos) {
+    const int32_t* dev_start_pos,
+    const int32_t* sparse_blocks,
+    int num_sparse_blocks,
+    int sparse_block_size) {
 
     sycl::queue& q = *ctx.queue;
     const auto* Q_h = reinterpret_cast<const sycl::half*>(Q);
@@ -628,6 +677,7 @@ void gqa_attention_forward(
     const int g_ratio    = cfg.gqa_ratio();
     const int q_stride   = (q_row_stride > 0) ? q_row_stride : (H_q * D);
     const float inv_sq_d = 1.0f / std::sqrt(static_cast<float>(D));
+    const bool use_sparse = (sparse_blocks != nullptr && num_sparse_blocks > 0 && sparse_block_size > 0);
 
     const int page_size   = kv_cache.page_size;
     const int max_pages   = kv_cache.max_pages;
@@ -639,6 +689,109 @@ void gqa_attention_forward(
     const auto* v_i4    = kv_cache.v_i4;
     const auto* k_scale = reinterpret_cast<const sycl::half*>(kv_cache.k_scale);
     const auto* v_scale = reinterpret_cast<const sycl::half*>(kv_cache.v_scale);
+
+    // 8-Q-head GQA collaborative KV-sharing fast path (16 Q / 2 KV, D=128 or D=256):
+    // 1 workgroup of 8 threads per (m, h_kv): each thread owns 1 Q head and collaboratively loads
+    // 1/8 of each K/V vector into SLM -> 8x lower KV cache bandwidth!
+    if (M >= 1 && g_ratio == 8 && (D == 128 || D == 256)) {
+        auto launch_gqa8_shared = [&](auto d_tag) {
+            constexpr int D_C = decltype(d_tag)::value;
+            constexpr int CHUNK = D_C / 8; // 16 for D=128, 32 for D=256
+            constexpr uint32_t SLM_K = 0;
+            constexpr uint32_t SLM_V = D_C * sizeof(float);
+            sycl::nd_range<2> ndr(
+                sycl::range<2>(static_cast<size_t>(M), static_cast<size_t>(H_kv) * 8),
+                sycl::range<2>(1, 8));
+            q.parallel_for(ndr, [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+                slm_init<2 * D_C * sizeof(float)>();
+                const int m        = static_cast<int>(item.get_group(0));
+                const int h_kv     = static_cast<int>(item.get_group(1));
+                const int q_local  = static_cast<int>(item.get_local_id(1));
+                const int h_q      = h_kv * 8 + q_local;
+                const int base_pos = dev_start_pos ? *dev_start_pos : start_pos;
+                const int total_kv = base_pos + m + 1;
+                const int total_steps = use_sparse ? (num_sparse_blocks * sparse_block_size) : total_kv;
+
+                const sycl::half* q_vec = Q_h + static_cast<size_t>(m) * q_stride + h_q * D_C;
+                sycl::half*       o_dst = O_h + static_cast<size_t>(m) * H_q * D_C + h_q * D_C;
+
+                simd<float, D_C> q_reg(0.0f);
+                #pragma unroll
+                for (int d = 0; d < D_C; d += 16) {
+                    q_reg.template select<16, 1>(d) = block_load<sycl::half, 16>(q_vec + d);
+                }
+
+                float m_stat = -1e30f;
+                float l_stat = 0.0f;
+                simd<float, D_C> o_acc(0.0f);
+
+                for (int step = 0; step < total_steps; ++step) {
+                    const int t = use_sparse
+                        ? (sparse_blocks[step / sparse_block_size] * sparse_block_size + (step % sparse_block_size))
+                        : step;
+                    if (t < 0 || t >= total_kv) continue;
+
+                    const size_t slot = (static_cast<size_t>(kv_layer_idx) * max_pages + (t / page_size)) * page_size + (t % page_size);
+                    const size_t off  = (slot * H_kv + h_kv) * D_C;
+                    const int d0      = q_local * CHUNK;
+
+                    // Collaboratively load K[d0..d0+CHUNK-1] and V[d0..d0+CHUNK-1] ONCE across all 8 Q heads!
+                    if (kqm == KVQuantMode::FP16) {
+                        simd<float, CHUNK> kv = block_load<sycl::half, CHUNK>(k_fp16 + off + d0);
+                        simd<float, CHUNK> vv = block_load<sycl::half, CHUNK>(v_fp16 + off + d0);
+                        slm_block_store<float, CHUNK>(SLM_K + d0 * sizeof(float), kv);
+                        slm_block_store<float, CHUNK>(SLM_V + d0 * sizeof(float), vv);
+                    } else {
+                        float ks = static_cast<float>(k_scale[slot * H_kv + h_kv]);
+                        float vs = static_cast<float>(v_scale[slot * H_kv + h_kv]);
+                        simd<int8_t, CHUNK> kb = block_load<int8_t, CHUNK>(k_i8 + off + d0);
+                        slm_block_store<float, CHUNK>(SLM_K + d0 * sizeof(float), simd<float, CHUNK>(kb) * ks);
+                        if (kqm == KVQuantMode::K8V4) {
+                            const uint8_t* p4 = v_i4 + off / 2 + d0 / 2;
+                            simd<uint8_t, CHUNK / 2> b = block_load<uint8_t, CHUNK / 2>(p4);
+                            simd<float, CHUNK> vv;
+                            vv.template select<CHUNK / 2, 2>(0) = simd<float, CHUNK / 2>(simd<int32_t, CHUNK / 2>(b & 0x0F) - 8) * vs;
+                            vv.template select<CHUNK / 2, 2>(1) = simd<float, CHUNK / 2>(simd<int32_t, CHUNK / 2>(b >> 4)   - 8) * vs;
+                            slm_block_store<float, CHUNK>(SLM_V + d0 * sizeof(float), vv);
+                        } else {
+                            simd<int8_t, CHUNK> vb = block_load<int8_t, CHUNK>(v_i8 + off + d0);
+                            slm_block_store<float, CHUNK>(SLM_V + d0 * sizeof(float), simd<float, CHUNK>(vb) * vs);
+                        }
+                    }
+                    barrier();
+
+                    simd<float, 16> dot_vec(0.0f);
+                    #pragma unroll
+                    for (int d = 0; d < D_C; d += 16) {
+                        simd<float, 16> kv = slm_block_load<float, 16>(SLM_K + d * sizeof(float));
+                        dot_vec += q_reg.template select<16, 1>(d) * kv;
+                    }
+                    float score   = sycl::ext::intel::esimd::reduce<float>(dot_vec, std::plus<>{}) * inv_sq_d;
+                    float m_new   = (score > m_stat) ? score : m_stat;
+                    float exp_old = (m_stat > -1e29f) ? sycl::ext::intel::esimd::exp(simd<float, 1>(m_stat - m_new))[0] : 0.0f;
+                    float exp_cur = sycl::ext::intel::esimd::exp(simd<float, 1>(score - m_new))[0];
+                    l_stat = l_stat * exp_old + exp_cur;
+                    m_stat = m_new;
+
+                    #pragma unroll
+                    for (int d = 0; d < D_C; d += 16) {
+                        simd<float, 16> vv = slm_block_load<float, 16>(SLM_V + d * sizeof(float));
+                        o_acc.template select<16, 1>(d) = o_acc.template select<16, 1>(d) * exp_old + vv * exp_cur;
+                    }
+                    barrier();
+                }
+
+                float inv_l = (l_stat > 0.0f) ? (1.0f / l_stat) : 0.0f;
+                #pragma unroll
+                for (int d = 0; d < D_C; d += 16) {
+                    block_store<sycl::half, 16>(o_dst + d, simd<sycl::half, 16>(o_acc.template select<16, 1>(d) * inv_l));
+                }
+            });
+        };
+        if (D == 128) launch_gqa8_shared(std::integral_constant<int, 128>{});
+        else          launch_gqa8_shared(std::integral_constant<int, 256>{});
+        return;
+    }
 
     // ESIMD Split-KV FlashAttention / FlashDecoding for ALL M >= 1 (compile-time D = 64/128/256, zero spills!)
     if (M >= 1 && (D == 64 || D == 128 || D == 256)) {
@@ -660,6 +813,7 @@ void gqa_attention_forward(
                 const int h_kv     = h_q / g_ratio;
                 const int base_pos = dev_start_pos ? *dev_start_pos : start_pos;
                 const int total_kv = base_pos + m + 1;
+                const int total_steps = use_sparse ? (num_sparse_blocks * sparse_block_size) : total_kv;
 
                 const sycl::half* q_vec = Q_h + static_cast<size_t>(m) * q_stride + h_q * D_C;
                 sycl::half*       o_dst = O_h + static_cast<size_t>(m) * H_q * D_C + h_q * D_C;
@@ -674,7 +828,11 @@ void gqa_attention_forward(
                 float l_stat = 0.0f;
                 simd<float, D_C> o_acc(0.0f);
 
-                for (int t = tid; t < total_kv; t += SPLIT_T) {
+                for (int step = tid; step < total_steps; step += SPLIT_T) {
+                    const int t = use_sparse
+                        ? (sparse_blocks[step / sparse_block_size] * sparse_block_size + (step % sparse_block_size))
+                        : step;
+                    if (t < 0 || t >= total_kv) continue;
                     const size_t slot = (static_cast<size_t>(kv_layer_idx) * max_pages + (t / page_size)) * page_size + (t % page_size);
                     const size_t off  = (slot * H_kv + h_kv) * D_C;
 
@@ -884,13 +1042,15 @@ void moe_grouped_decode_forward(
             q, X_h, table.gu_data,
             reinterpret_cast<const sycl::half* const*>(table.gu_scales),
             reinterpret_cast<const sycl::half* const*>(table.gu_szps),
-            topk_ids, Mid_h, num_experts, top_k, table.shared_bundled, N_ff, H);
+            topk_ids, Mid_h, num_experts, top_k, table.shared_bundled, N_ff, H,
+            table.gu_hi);
     } else {
         launch_qwen_moe_swiglu_decode_b60<8, 128>(
             q, X_h, table.gu_data,
             reinterpret_cast<const sycl::half* const*>(table.gu_scales),
             reinterpret_cast<const sycl::half* const*>(table.gu_szps),
-            topk_ids, Mid_h, num_experts, top_k, table.shared_bundled, N_ff, H);
+            topk_ids, Mid_h, num_experts, top_k, table.shared_bundled, N_ff, H,
+            table.gu_hi);
     }
 
     // 2. Grouped Down-Proj + Weighted Sum + Residual Add
@@ -901,19 +1061,32 @@ void moe_grouped_decode_forward(
             topk_ids, topk_weights, Res_in, Res_h,
             num_experts, top_k, table.shared_bundled, table.shared_gated, H, N_ff);
     } else if (table.group_size == 32) {
-        launch_qwen_moe_down_reduce_w4_b60<8, 32>(
-            q, Mid_h, table.dn_data,
-            reinterpret_cast<const sycl::half* const*>(table.dn_scales),
-            reinterpret_cast<const sycl::half* const*>(table.dn_szps),
-            topk_ids, topk_weights, Res_in, Res_h,
-            num_experts, top_k, table.shared_bundled, table.shared_gated, H, N_ff);
+        // For N_ff <= 512 (16 groups of 32), SK=4 gives 4 groups/thread (2x less SLM barrier overhead than SK=8)
+        if (N_ff <= 512) {
+            launch_qwen_moe_down_reduce_w4_b60<4, 32>(
+                q, Mid_h, table.dn_data,
+                reinterpret_cast<const sycl::half* const*>(table.dn_scales),
+                reinterpret_cast<const sycl::half* const*>(table.dn_szps),
+                topk_ids, topk_weights, Res_in, Res_h,
+                num_experts, top_k, table.shared_bundled, table.shared_gated, H, N_ff,
+                table.dn_hi);
+        } else {
+            launch_qwen_moe_down_reduce_w4_b60<8, 32>(
+                q, Mid_h, table.dn_data,
+                reinterpret_cast<const sycl::half* const*>(table.dn_scales),
+                reinterpret_cast<const sycl::half* const*>(table.dn_szps),
+                topk_ids, topk_weights, Res_in, Res_h,
+                num_experts, top_k, table.shared_bundled, table.shared_gated, H, N_ff,
+                table.dn_hi);
+        }
     } else {
         launch_qwen_moe_down_reduce_w4_b60<8, 128>(
             q, Mid_h, table.dn_data,
             reinterpret_cast<const sycl::half* const*>(table.dn_scales),
             reinterpret_cast<const sycl::half* const*>(table.dn_szps),
             topk_ids, topk_weights, Res_in, Res_h,
-            num_experts, top_k, table.shared_bundled, table.shared_gated, H, N_ff);
+            num_experts, top_k, table.shared_bundled, table.shared_gated, H, N_ff,
+            table.dn_hi);
     }
 }
 
@@ -981,7 +1154,8 @@ void moe_grouped_batched_forward(
             scratch.expert_counts, scratch.expert_offsets,
             scratch.active_experts, scratch.num_active_experts,
             scratch.sorted_pair_idx, Inter_h,
-            M, num_experts, top_k, grouped_shared, H, N_ff);
+            M, num_experts, top_k, grouped_shared, H, N_ff,
+            table.gu_hi);
     } else {
         launch_moe_grouped_swiglu_b60<128>(
             q, X_h,
@@ -991,7 +1165,8 @@ void moe_grouped_batched_forward(
             scratch.expert_counts, scratch.expert_offsets,
             scratch.active_experts, scratch.num_active_experts,
             scratch.sorted_pair_idx, Inter_h,
-            M, num_experts, top_k, grouped_shared, H, N_ff);
+            M, num_experts, top_k, grouped_shared, H, N_ff,
+            table.gu_hi);
     }
 
     // 3. 256-GRF XMX DPAS grouped Down-Projection (+ virtual shared expert if small M)
@@ -1013,7 +1188,8 @@ void moe_grouped_batched_forward(
             scratch.expert_counts, scratch.expert_offsets,
             scratch.active_experts, scratch.num_active_experts,
             scratch.sorted_pair_idx, Pair_h,
-            M, num_experts, top_k, grouped_shared, H, N_ff);
+            M, num_experts, top_k, grouped_shared, H, N_ff,
+            table.dn_hi);
     } else {
         launch_moe_grouped_down_w4_b60<128>(
             q, Inter_h,
@@ -1023,7 +1199,8 @@ void moe_grouped_batched_forward(
             scratch.expert_counts, scratch.expert_offsets,
             scratch.active_experts, scratch.num_active_experts,
             scratch.sorted_pair_idx, Pair_h,
-            M, num_experts, top_k, grouped_shared, H, N_ff);
+            M, num_experts, top_k, grouped_shared, H, N_ff,
+            table.dn_hi);
     }
 
     if (split_shared_prefill) {
@@ -1035,7 +1212,8 @@ void moe_grouped_batched_forward(
             table.sh_gu_data,
             reinterpret_cast<const sycl::half*>(table.sh_gu_scales),
             reinterpret_cast<const sycl::half*>(table.sh_gu_szps),
-            sh_inter, M, N_ff, H);
+            sh_inter, M, N_ff, H,
+            table.sh_gu_hi);
         if (table.down_format == QuantFormat::Q6_K_B60_VNNI2) {
             launch_qwen_q6k_gemm_b60(
                 q, sh_inter,
@@ -1048,7 +1226,8 @@ void moe_grouped_batched_forward(
                 table.sh_dn_data,
                 reinterpret_cast<const sycl::half*>(table.sh_dn_scales),
                 reinterpret_cast<const sycl::half*>(table.sh_dn_szps),
-                nullptr, nullptr, sh_out, M, H, N_ff);
+                nullptr, nullptr, sh_out, M, H, N_ff,
+                table.sh_dn_hi);
         }
     }
 
@@ -1110,8 +1289,19 @@ void embedding_lookup(
             const int nt = tok / 16, lane = tok % 16;
             const int k_tiles = K / 16, g_tiles = K / G;
             const int kt = k / 16, k_in = k % 16, g = k / G;
-            float sc  = static_cast<float>(scales[(static_cast<size_t>(nt) * g_tiles + g) * 16 + lane]);
-            float szp = static_cast<float>(szps[(static_cast<size_t>(nt) * g_tiles + g) * 16 + lane]);
+            float sc, szp;
+            if (data_hi != nullptr && G == 32) {
+                const int sb_tiles = K / 256;
+                const int sb = g >> 3;
+                float d    = static_cast<float>(scales[(static_cast<size_t>(nt) * sb_tiles + sb) * 16 + lane]);
+                float dmin = static_cast<float>(szps[(static_cast<size_t>(nt) * sb_tiles + sb) * 16 + lane]);
+                const uint8_t* mp = data_hi + (static_cast<size_t>(nt) * g_tiles + g) * 32;
+                sc  = d    * static_cast<float>(mp[lane]);
+                szp = dmin * static_cast<float>(mp[16 + lane]);
+            } else {
+                sc  = static_cast<float>(scales[(static_cast<size_t>(nt) * g_tiles + g) * 16 + lane]);
+                szp = static_cast<float>(szps[(static_cast<size_t>(nt) * g_tiles + g) * 16 + lane]);
+            }
             uint8_t b = data[(static_cast<size_t>(nt) * k_tiles + kt) * 128 + (k_in / 2) * 16 + lane];
             uint8_t w = (k_in & 1) ? (b >> 4) : (b & 0x0F);
             dst = static_cast<sycl::half>(static_cast<float>(w) * sc + szp);
@@ -1375,6 +1565,65 @@ void qwen4_fused_hyperconn_rmsnorm(
     });
 }
 
+void qwen4_qsa_build_block_summaries(
+    ExecContext& ctx,
+    const PagedKVCache& kv_cache,
+    int kv_layer_idx,
+    int num_blocks,
+    int block_size,
+    const QwenModelConfig& cfg,
+    int8_t* idx_k_blocks,
+    half_t* idx_k_scales) {
+
+    sycl::queue& q = *ctx.queue;
+    const int D = cfg.head_dim;
+    const int dim_sum = (D < 128) ? D : 128;
+    const int H_kv = cfg.num_kv_heads;
+    const int page_size = kv_cache.page_size;
+    const int max_pages = kv_cache.max_pages;
+    const KVQuantMode kqm = kv_cache.mode;
+    const auto* k_fp16  = reinterpret_cast<const sycl::half*>(kv_cache.k_fp16);
+    const auto* k_i8    = kv_cache.k_i8;
+    const auto* k_scale = reinterpret_cast<const sycl::half*>(kv_cache.k_scale);
+    auto* sc_out = reinterpret_cast<sycl::half*>(idx_k_scales);
+
+    q.parallel_for(sycl::range<1>(static_cast<size_t>(num_blocks)), [=](sycl::item<1> idx) {
+        const int b = static_cast<int>(idx.get_id(0));
+        float avg[128];
+        for (int d = 0; d < 128; ++d) avg[d] = 0.0f;
+        int cnt = 0;
+        for (int sub = 0; sub < block_size; ++sub) {
+            const int t = b * block_size + sub;
+            const size_t slot = (static_cast<size_t>(kv_layer_idx) * max_pages + (t / page_size)) * page_size + (t % page_size);
+            for (int h = 0; h < H_kv; ++h) {
+                const size_t off = (slot * H_kv + h) * D;
+                if (kqm == KVQuantMode::FP16) {
+                    for (int d = 0; d < dim_sum; ++d) avg[d] += static_cast<float>(k_fp16[off + d]);
+                } else {
+                    float ks = static_cast<float>(k_scale[slot * H_kv + h]);
+                    for (int d = 0; d < dim_sum; ++d) avg[d] += static_cast<float>(k_i8[off + d]) * ks;
+                }
+                ++cnt;
+            }
+        }
+        float inv_c = (cnt > 0) ? (1.0f / static_cast<float>(cnt)) : 1.0f;
+        float amax = 0.0f;
+        for (int d = 0; d < 128; ++d) {
+            avg[d] *= inv_c;
+            float a = sycl::fabs(avg[d]);
+            if (a > amax) amax = a;
+        }
+        float sc = (amax > 1e-8f) ? (amax / 127.0f) : 1.0f;
+        float inv_sc = 1.0f / sc;
+        sc_out[b] = static_cast<sycl::half>(sc);
+        for (int d = 0; d < 128; ++d) {
+            int qi = static_cast<int>(sycl::round(avg[d] * inv_sc));
+            qi = sycl::clamp(qi, -127, 127);
+            idx_k_blocks[static_cast<size_t>(b) * 128 + d] = static_cast<int8_t>(qi);
+        }
+    });
+}
+
 void qwen4_qsa_indexer_topk(
     ExecContext& ctx,
     const half_t* idx_q,
@@ -1605,7 +1854,7 @@ void qwen4_hc_pre_mix(
     half_t* gate_scratch,
     int M, int H, int hc, int hc_lr, float eps) {
 
-    if (M >= 2 && M <= 8 && hc == 4 && rrms_scratch != nullptr &&
+    if (M >= 1 && M <= 8 && hc == 4 && rrms_scratch != nullptr &&
         W_down.format == QuantFormat::Q8_0_B60_VNNI2 &&
         W_up.format == QuantFormat::Q8_0_B60_VNNI2 &&
         (H % 32 == 0) && (hc_lr % 32 == 0) && (W_down.N % 16 == 0) &&
@@ -1774,20 +2023,36 @@ void linear_argmax_forward(
             partial_sums, out_max_prob);
         return;
     }
-    if (W.format == QuantFormat::W4_B60_VNNI2_G32 && M == 1 && W.N >= 16384) {
-        launch_qwen_w4a16_decode_nosplit_argmax_b60<32>(
-            q, A_h, W.data, Sc_h, Szp_h, B_h,
-            W.N, W.K, vocab_size,
-            partial_vals, partial_idxs, out_ids,
-            partial_sums, out_max_prob);
+    if (W.format == QuantFormat::W4_B60_VNNI2_G32 && M >= 1 && M <= 6 && W.N >= 16384) {
+        if (M == 1) {
+            launch_qwen_w4a16_decode_nosplit_argmax_b60<32>(
+                q, A_h, W.data, Sc_h, Szp_h, B_h,
+                W.N, W.K, vocab_size,
+                partial_vals, partial_idxs, out_ids,
+                partial_sums, out_max_prob, W.data_hi);
+        } else {
+            launch_qwen_w4a16_decode_nosplit_batch_argmax_b60<32>(
+                q, A_h, W.data, Sc_h, Szp_h, B_h,
+                M, W.N, W.K, vocab_size,
+                partial_vals, partial_idxs, out_ids,
+                partial_sums, out_max_prob, W.data_hi);
+        }
         return;
     }
-    if (W.format == QuantFormat::W4_B60_VNNI2_G128 && M == 1 && W.N >= 16384) {
-        launch_qwen_w4a16_decode_nosplit_argmax_b60<128>(
-            q, A_h, W.data, Sc_h, Szp_h, B_h,
-            W.N, W.K, vocab_size,
-            partial_vals, partial_idxs, out_ids,
-            partial_sums, out_max_prob);
+    if (W.format == QuantFormat::W4_B60_VNNI2_G128 && M >= 1 && M <= 6 && W.N >= 16384) {
+        if (M == 1) {
+            launch_qwen_w4a16_decode_nosplit_argmax_b60<128>(
+                q, A_h, W.data, Sc_h, Szp_h, B_h,
+                W.N, W.K, vocab_size,
+                partial_vals, partial_idxs, out_ids,
+                partial_sums, out_max_prob);
+        } else {
+            launch_qwen_w4a16_decode_nosplit_batch_argmax_b60<128>(
+                q, A_h, W.data, Sc_h, Szp_h, B_h,
+                M, W.N, W.K, vocab_size,
+                partial_vals, partial_idxs, out_ids,
+                partial_sums, out_max_prob);
+        }
         return;
     }
 
@@ -1993,7 +2258,8 @@ void qwen4_gdn_step_full(
     float* specla_dec,
     const int32_t* dev_specla_commit_count,
     const int32_t* dev_specla_bank,
-    size_t specla_k_bank_stride) {
+    size_t specla_k_bank_stride,
+    int ab_stride) {
 
     sycl::queue& q = *ctx.queue;
     const auto* qkv_h = reinterpret_cast<const sycl::half*>(qkv_in);
@@ -2010,6 +2276,7 @@ void qwen4_gdn_step_full(
     const int C     = 2 * qk_d + v_d;
     const int eff_qkv_stride = (qkv_stride > 0) ? qkv_stride : C;
     const int eff_z_stride   = (z_stride > 0)   ? z_stride   : v_d;
+    const int eff_ab_stride  = (ab_stride > 0)  ? ab_stride  : h_v;
     const int hist  = d_conv - 1;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(D));
     const size_t s_stride = state_slot_stride ? state_slot_stride : (static_cast<size_t>(h_v) * D * D);
@@ -2018,9 +2285,9 @@ void qwen4_gdn_step_full(
     const bool use_specla = (use_slots && specla_k != nullptr && specla_delta != nullptr && specla_dec != nullptr &&
                              dev_specla_commit_count != nullptr && dev_specla_bank != nullptr && specla_k_bank_stride > 0);
 
-    // Multi-token register-resident fast path for D==128, d_conv==4 (M=2..16 verify or chunked prefill):
-    // Holds all 4 rows of S (32 GRFs/thread) in Xe2 registers across all M tokens + SpecLA deferred commit!
-    if (D == 128 && d_conv == 4 && M > 1 && M <= 16 && (use_specla || !use_slots)) {
+    // Multi-token register-resident fast path for D==128, d_conv==4 (M=2..16 SpecLA verify OR any M>1 prefill chunk):
+    // Holds all 4 rows of S (32 GRFs/thread) in Xe2 registers across all M tokens (1 GDDR6 read+write of S for entire chunk!).
+    if (D == 128 && d_conv == 4 && M > 1 && ((!use_slots) || (use_specla && M <= 16))) {
         const int total_heads = 2 * h_k + h_v;
 
         // Stage 1: Single launch for all M tokens — Conv1d(4-tap) + SiLU + Per-Head L2-Norm(Q, K)
@@ -2155,8 +2422,8 @@ void qwen4_gdn_step_full(
             // 2. Run all M tokens purely in registers (zero S GDDR6 traffic per token!)
             for (int m = 0; m < M; ++m) {
                 const sycl::half* z_m   = z_h   + static_cast<size_t>(m) * eff_z_stride;
-                const sycl::half* al_m  = al_h  + static_cast<size_t>(m) * h_v;
-                const sycl::half* be_m  = be_h  + static_cast<size_t>(m) * h_v;
+                const sycl::half* al_m  = al_h  + static_cast<size_t>(m) * eff_ab_stride;
+                const sycl::half* be_m  = be_h  + static_cast<size_t>(m) * eff_ab_stride;
                 sycl::half*       out_m = out_h + static_cast<size_t>(m) * v_d;
                 const float*      tmp_m = conv_tmp + static_cast<size_t>(m) * C;
 

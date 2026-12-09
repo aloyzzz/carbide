@@ -139,10 +139,10 @@ inline double effective_bytes_per_weight(QuantFormat fmt) {
     switch (fmt) {
         case QuantFormat::F32:                      return 4.0;
         case QuantFormat::F16:                      return 2.0;
-        // W4_B60_VNNI2_G32: 0.5B weight + 2B scale / 32 + 2B szp / 32 = 0.625 B/weight
-        // (vs raw Q4_K 144/256 = 0.5625 B/w; +0.0625 B/w eliminates ALL 6-bit scale unpacking!)
+        // W4_B60_VNNI2_G32 (compact super-block metadata):
+        //   0.5B nibbles + 2B uint8 (sc_q, m_q)/32 + 4B FP16 (d, -dmin)/256 = 0.578125 B/weight
         case QuantFormat::W4_B60_VNNI2_G32:
-        case QuantFormat::W4_B60_SWIGLU_VNNI2_G32:  return 0.625;
+        case QuantFormat::W4_B60_SWIGLU_VNNI2_G32:  return 0.578125;
         // W4_B60_VNNI2_G128: 0.5B + 4B / 128 = 0.53125 B/weight
         case QuantFormat::W4_B60_VNNI2_G128:
         case QuantFormat::W4_B60_SWIGLU_VNNI2_G128: return 0.53125;

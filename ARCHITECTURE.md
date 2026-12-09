@@ -127,8 +127,8 @@ Every packed matrix is stored as 16-column micro-tiles whose lane index is the *
 
 | Format | Tile bytes | Layout | B/weight | Produced from |
 |---|---|---|---|---|
-| `W4_B60_VNNI2_G32` | 128 | `[N/16, K/16, 8(d), 16(n)]`; byte `d*16+lane` = weights for K `2d`, `2d+1` | 0.625 | GGUF Q4_K (lossless) |
-| `W4_B60_SWIGLU_VNNI2_G32` | 256 | same tile, first 128 B gate, next 128 B up; scales/szps interleaved per 16 | 0.625 | Q4_K gate+up pair |
+| `W4_B60_VNNI2_G32` | 128 | `[N/16, K/16, 8(d), 16(n)]`; compact super-block FP16 `d`/`-dmin` + uint8 `[sc_q, m_q]` in `data_hi` | 0.578125 | GGUF Q4_K (lossless) |
+| `W4_B60_SWIGLU_VNNI2_G32` | 256 | same tile, first 128 B gate, next 128 B up; interleaved compact super-block metadata in `data_hi` | 0.578125 | Q4_K gate+up pair |
 | `W4_B60_VNNI2_G128` | 128 | same 16×16 tile, group 128 | 0.53125 | IQ4_XS, AutoRound/AWQ, MTP fallback |
 | `W4A8_B60_VNNI4_G32/G128` | 256 | `[N/16, K/32, 8(d), 16(n), 2]`, signed nibbles | 0.5625 / 0.515625 | `repack_w4_to_b60_vnni4` only |
 | `Q6_K_B60_VNNI2` | 128 + 64 | low plane `[8(d),16(n)]`, high plane `[4(q),16(n)]`; value `(lo \| hi<<4) - 32`, G=16 | 0.875 | GGUF Q6_K (lossless) |
@@ -258,7 +258,7 @@ During MTP verify, `qwen4_gdn_step_full` holds all 4 rows of `S` (32 GRFs/thread
 | `qwen4_gdn_specla_commit` | flush pending SpecLA rank-1 `(k, delta, dec)` updates into durable GDN state `S` |
 | `qwen4_gdn_decode_step`, `qwen4_gdn_prefill_chunk`, `qwen4_gdn_step_full` | GDN variants |
 | `qwen4_hc_*`, `qwen4_mtp_concat_eh` | hyper-connection read/write/mix, MTP EH concat |
-| `qwen4_qsa_unpack_qkv`, `qwen4_qsa_apply_gate`, `qwen4_qsa_indexer_topk` | QSA unpack/gate; indexer exists but is unused |
+| `qwen4_qsa_unpack_qkv`, `qwen4_qsa_apply_gate`, `qwen4_qsa_build_block_summaries`, `qwen4_qsa_indexer_topk` | QSA unpack/gate; sparse 4-token block indexer invoked when `seq_len > 2560` |
 | `qwen4_shared_expert_gate_add`, `qwen4_ple_postops` | shared-expert scalar gate; PLE norm/conv/residual |
 | `qwen4_fused_hyperconn_rmsnorm` | FP8-branch mix + zero-centered norm (unused by the engine) |
 
@@ -268,9 +268,14 @@ Exact conditions, in file order:
 
 | Format | Condition | Kernel |
 |---|---|---|
-| `W4_B60_VNNI2_G32` | `M == 1`, `select_split_k` = 16/4/other | `launch_qwen_w4a16_decode_splitk_b60<16\|4\|8, 32>` (a computed 2 also lands on 8) |
-| | `M > 1` | `launch_qwen_w4a16_gemm_b60<32>` |
-| `W4_B60_VNNI2_G128` | `M == 1` | `launch_qwen_w4a16_decode_splitk_b60<8, 128>` |
+| `W4_B60_VNNI2_G32` | `M == 1 && N ≥ 8192` | `launch_qwen_w4a16_decode_nosplit_b60<32>` (double-buffered; `_argmax` when greedy & `N ≥ 16384`) |
+| | `2 ≤ M ≤ 6 && N ≥ 16384` | `launch_qwen_w4a16_decode_nosplit_batch_b60<32>` (double-buffered; `_batch_argmax` when greedy) |
+| | `M == 1`, `select_split_k` = 16/8/4/2/1 | `launch_qwen_w4a16_decode_splitk_b60<16\|8\|4\|2, 32>` (or `nosplit` for `sk == 1`) |
+| | `M ≥ 32 && use_w4a8_prefill` | dynamic INT8 activation quant + `launch_qwen_w4a16_as_w4a8_prefill_b60` (`s8` DPAS, 197 INT8 TOPS, zero extra VRAM) |
+| | else (`M > 1`) | `launch_qwen_w4a16_gemm_b60<32>` |
+| `W4_B60_VNNI2_G128` | `M == 1 && N ≥ 16384` | `launch_qwen_w4a16_decode_nosplit_b60<128>` (`_argmax` when greedy) |
+| | `2 ≤ M ≤ 6 && N ≥ 16384` | `launch_qwen_w4a16_decode_nosplit_batch_b60<128>` (`_batch_argmax` when greedy) |
+| | `M == 1` | `launch_qwen_w4a16_decode_splitk_b60<8, 128>` |
 | | `M > 1` | `launch_qwen_w4a16_gemm_b60<128>` |
 | `W4A8_*` | any `M` | quantize activation row on device (16-wide `hmax(abs)`, clamp ±127), then `launch_qwen_w4a8_gemm_b60<G>` |
 | `Q6_K_B60_VNNI2` | `M == 1 && N ≥ 16384` | `launch_qwen_q6k_decode_nosplit_b60` (double-buffered; `_batch_argmax` when greedy) |
@@ -282,8 +287,9 @@ Exact conditions, in file order:
 | | `M == 1` | split-K, factor 32 when `N ≤ 256 && K ≥ 1024`, 16 when `N ≤ 1024 && K ≥ 2048`, else 8 |
 | | `M > 1 && (N < 16 \|\| (M > 8 && N < 32))` | `launch_qwen_q8_0_narrow_batch_b60` (one launch for all rows) |
 | | else | `launch_qwen_q8_0_gemm_b60` |
-| `F16` | `M == 1` | `launch_qwen_f16_decode_splitk_b60<8>` |
-| | `M > 1 && K % 32 == 0` | 4-row × 32-wide register tile, one work item per (4-row block, N) |
+| `F16` | `M == 1` | `launch_qwen_f16_decode_splitk_b60<16\|8>` (SK=16 when `N ≤ 64 && K ≥ 1024`) |
+| | `2 ≤ M ≤ 8 && K % 32 == 0` | `launch_qwen_f16_smallm_splitk_b60<16\|8>` (SK=16 when `N ≤ 64 && K ≥ 1024`) |
+| | `M > 8 && K % 32 == 0` | 4-row × 32-wide register tile, one work item per (4-row block, N) |
 | | else | 16-wide scalar-row kernel |
 
 W4A8 activation scratch uses `ctx_.w4a8_a_i8/a_sc` when `M·K ≤ w4a8_cap_elems` and `M ≤ w4a8_cap_rows`; otherwise it allocates `malloc_device`, waits, and frees. `fused_swiglu_forward` always uses split-K 8 at `M == 1` and the 256-GRF DPAS GEMM otherwise.
@@ -370,7 +376,7 @@ Used by `--benchmark`, `--serve` without `--model`, `--diagnose` without `--mode
 Notable tensor-shape handling in this loader:
 
 - **Fused QKV**: `attn_qkv.weight` is used as-is; `attn_qkv_gate.weight` (Unsloth layout) is split at `qkv_n = 2·h_k·D + h_v·D`, with the tail becoming `attn_gate`.
-- **GDN gates**: separate `ssm_alpha`/`ssm_beta` are kept in F16 when `N < 64` (`upload_matrix_f16`) to avoid narrow-N quantized fallbacks; a fused `ssm_beta_alpha` is split at `N_v` and both halves are dequantized to F16.
+- **GDN gates**: `ssm_beta_alpha` is kept fused as a single `[2·N_v, H]` FP16 matrix (`lw.w_ssm_beta_alpha`); separate narrow `ssm_alpha`/`ssm_beta` (`N < 64`) are concatenated into `[beta; alpha]` at load time so `run_layer_weights` executes 1 launch/layer with `ab_stride = 2·N_v`.
 - **HC projections**: either separate `hc_*_down.weight` + `hc_*_inject.weight`, or a fused `hc_*_down_inject.weight` of shape `[hc·H, hc_lr + hc]` split by `ggml_matrix_slice_bytes`.
 - **Shared expert down**: when routed experts are W4 g32 and the shared down is Q8_0 with `K % 256 == 0`, it is dequantized and re-quantized to Q4_K so all experts (including shared) fit one grouped kernel.
 - Narrow F32 hyperparameters (`ssm_conv1d`, `ssm_a`, `ssm_dt.bias`, `ssm_norm`, PLE norms/conv) upload through `upload_vec_fp32`.
@@ -502,7 +508,8 @@ sequenceDiagram
 - Eligibility: `eff_mtp > 0`, `mtp_head.enabled`, `max_new_tokens > 1`. `eff_mtp` is the per-request override or `cfg.mtp_depth`.
 - `mtp_draft_next(token, mtp_pos, h_state_inout)` has three bodies: Qwen4 4-stream HC (`enorm`+`stream_rmsnorm(h)` → per-branch `eh_proj` at `M = hc` → full HC attention+MoE block → `hc_head_*` or the output-HC collapse), a plain full transformer block, and the FFN-only fallback. It finishes with `argmax_f16` over the draft head (32768 columns when FR-Spec is active) and maps through `draft_to_full`.
 - Drafts run the graph only when `h_state_inout == buf_mtp_h_`; other callers (prefix prefill) execute eagerly.
-- **PLE overlap**: before drafting, `generate_with_stats` starts `start_ple_prefetch_slot(0, cur, …)` and one slot per drafted token, each running the n-gram lookup + row dequantize on a `std::async` worker into `host_ple_emb_[slot]`. `prepare_ple_embeddings` consumes the futures when the verified token ids match (`ple_prefetch_count_ == M`, ids equal), otherwise it drains and recomputes synchronously. `compute_ple_row_into` uses the direct-mapped `ple_row_cache_` for IQ4_NL rows (single-threaded path only).
+- **PLE overlap**: before drafting, `generate_with_stats` enqueues `start_ple_prefetch_slot(0, cur, …)` and one slot per drafted token onto a persistent `ple_worker_` thread (backed by the 1M-slot direct-mapped `ple_row_cache_`, zero `std::async` spawn overhead) writing into `host_ple_emb_[slot]`. `prepare_ple_embeddings` drains the worker when verified token ids match (`ple_prefetch_count_ == M`, ids equal), otherwise it drains and recomputes synchronously.
+- **Single-graph `k`-step MTP drafting**: when GPU-resident FR-Spec `draft_token_embd` (or GPU `token_embd`) is available and confidence early-exit is off, `mtp_draft_k` captures all `k` draft steps in `mtp_draft_k_graphs_[k]` with zero host-device syncs between draft steps, reading back only `k * 4` bytes once before verification.
 - Verification uses `forward_batch_sampled(..., use_spec_slots=true)` with `M = k_draft + 1`; the batched Q6_K/Q8_0 no-split kernels make that one verification pass read each lm_head tile once for all 2–4 rows.
 - Acceptance compares target `d` against draft `d+1`; the first mismatch becomes the corrected token, and a full match emits the bonus token at index `k`.
 - Commit: copy the accepted hidden state (HC-aware: `buf_hc_R_[accepted]`, or `buf_x_norm_`/`buf_x_[accepted]`), advance `pos` by `accepted+1`, set `kv_cache_.seq_len` and `mtp_kv_seq_len_`, and set `committed_slot = spec_slot(accepted)` — O(1) rollback of the GDN ring.
@@ -626,16 +633,15 @@ Real-model coverage comes from `--sanity-gguf`, which pulls actual Q4_K/Q6_K/Q8_
 
 - **Hyper-connections**: `qwen4_hc_broadcast` replicates the embedding into `hc` branches. `qwen4_hc_stream_rmsnorm` normalizes each branch with its own `[hc·H]` weight slice. `qwen4_hc_silu_up_mix` normally runs `silu(lo/hc) → up → sigmoid(gate)·xn → Σ/hc` in one launch (Q8 fast path for `M ≤ 4, hc == 4`), else falls back to `hc_silu_div → linear → hc_mix`. `qwen4_hc_write` adds `block_out · (2·sigmoid(inject/hc))` per branch. The separate `qwen4_fused_hyperconn_rmsnorm` (FP8 branches) is implemented but unused.
 - **GDN full step**: `qwen4_gdn_step_full` is the real path whenever the SSM tensors exist. Stage 1 fuses conv1d(4)+SiLU+per-head L2 norm in one ESIMD kernel with conv state laid out as `[3, C]` for coalesced 64 B traffic; stage 2 is a single-pass delta rule over `S` (`S ← dec·S`, `δ = (v − Sᵀk)·β`, `S += δkᵀ`, `o = Sᵀq`) followed by `RMSNorm(o)·ssm_norm·sigmoid(z)`, 32 threads per head. `dec = exp(softplus(alpha + dt_bias)·ssm_a)`. All variants accept `src_slots`/`dst_slots` plus slot strides for ring addressing; without them they operate on the base pointer. The `D == 128 && d_conv == 4` case is specialized; a generic path covers other shapes.
-- **QSA**: `qwen4_qsa_unpack_qkv` splits interleaved `[q(D), gate(D)]` rows and appends K/V; `qwen4_qsa_apply_gate` multiplies attention output by `sigmoid(gate)`. `qwen4_qsa_indexer_topk` exists in both backends (tested) but the engine never calls it.
+- **QSA**: `qwen4_qsa_unpack_qkv` splits interleaved `[q(D), gate(D)]` rows and appends K/V; `qwen4_qsa_apply_gate` multiplies attention output by `sigmoid(gate)`. Past `seq_len > 2560` (`M == 1`), `qwen4_qsa_build_block_summaries` + `qwen4_qsa_indexer_topk` select top-512 4-token blocks passed into `gqa_attention_forward`; on B60 when `gqa_ratio == 8`, all 8 Q heads per KV head share a single collaborative K/V load in SLM.
 - **PLE**: `prepare_ple_embeddings` consumes prefetched rows or calls `compute_ple_row_into` per token; both maintain the 2-token rolling history, cut on `ple_eos_token_id`, and for each `(n = 2..ngram_size, head)` compute `mixed = ⊕_{k<n} ctx[k]·multiplier[k]`, map it into `ple_head_vocab_sizes[h]` + `ple_head_offsets[h]`, and dequantize that table row (IQ4_NL or F16/BF16, host-side). `qwen4_ple_postops` then runs three launches: per-branch key/query RMSNorm + signed-sqrt dot → sigmoid gate + gated value RMSNorm with `norm_conv` (128 threads per branch); a **fully parallel** 16-wide dilated FIR — each `(token, 16-lane chunk)` reads its taps from `normed_buf` or, for negative token indices, from the tail of `hist_state`; and a history advance by `M` tokens. No sequential token loop remains.
 
 ## Known gaps and quirks
 
-- `qwen4_qsa_indexer_topk` is implemented and tested but never invoked; QSA layers run dense GQA plus output gating.
 - `Q8_0_B60_VNNI4` has a repacker but no dispatcher case in either backend: on CPU it silently writes nothing, on GPU it is reinterpreted as F16. `repack_q8_0_to_b60_vnni4` is never called.
-- `repack_q8_0_to_b60_vnni4` and `repack_w4_to_b60_vnni4` are only reachable from tests or external callers; the GGUF path never produces W4A8, so `enable_w4a8_prefill` / `use_w4a8_prefill` is assigned and never read. `ExecContext::default_split_k` is likewise unused.
-- The FR-Spec draft head is built only from the **main** GGUF's `output.weight`/`token_embd.weight`, requires `vocab_size > 32768` and `H % 256 == 0`, and re-quantizes the selected rows to W4 g32 (lossy for a Q6_K/Q8_0 source).
-- PLE table rows assume 2 bytes per element unless the table is IQ4_NL (`row_bytes = h_dim·2`), so an F32 table would be mis-strided; `load_gguf_vec_as_fp16` also returns an empty vector for FP8. `ple_row_cache_` is only used by the single-threaded path, never by the async prefetch workers.
+- `repack_q8_0_to_b60_vnni4` and `repack_w4_to_b60_vnni4` are only reachable from tests or external callers; `W4_B60_VNNI2_G32` prefill (`M ≥ 32`) instead unpacks nibbles on the fly into `s8` DPAS (`launch_qwen_w4a16_as_w4a8_prefill_b60`) when `ctx.use_w4a8_prefill` is enabled. `ExecContext::default_split_k` is unused.
+- The FR-Spec draft head is built only from the **main** GGUF's `output.weight`/`token_embd.weight`, requires `vocab_size > 65536` and `H % 256 == 0`, slices `Q4_K` rows losslessly (re-quantizes Q6_K/Q8_0), and also builds a GPU-resident `draft_token_embd` when VRAM headroom allows.
+- PLE table rows assume 2 bytes per element unless the table is IQ4_NL (`row_bytes = h_dim·2`), so an F32 table would be mis-strided; `load_gguf_vec_as_fp16` also returns an empty vector for FP8.
 - `.b60w4` loading binds only embeddings, attention projections and FFN. MoE experts written by `convert_gguf_to_b60w4` (`ffn_gate_up_exp.<e>.b60`, `ffn_down_exp.<e>.b60`), norms, GDN/HC/PLE tensors and the container's tokenizer blob are all ignored.
 - GGUF integer metadata arrays larger than 64 entries are skipped, so any future metadata with a large int array would be invisible.
 - GDN kernels derive `C = 2·h_k·D + h_v·D` internally and take no QKV stride, so they assume the shared `buf_qkv_` row stride equals `C`; a config whose widest projection exceeds that would misread.

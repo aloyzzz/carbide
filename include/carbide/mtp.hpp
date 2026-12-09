@@ -64,6 +64,7 @@ struct TransformerLayerWeights {
     PackedWeightMatrix w_gdn_gate;               // [gdn_v_dim, H] attn_gate.weight
     PackedWeightMatrix w_ssm_alpha;              // [gdn_v_heads, H] ssm_alpha.weight
     PackedWeightMatrix w_ssm_beta;               // [gdn_v_heads, H] ssm_beta.weight
+    PackedWeightMatrix w_ssm_beta_alpha;         // [2*gdn_v_heads, H] fused [beta; alpha] F16 (halves narrow launches)
     const float*       ssm_conv1d     = nullptr; // [conv_channels * d_conv]
     const float*       ssm_a          = nullptr; // [gdn_v_heads]
     const float*       ssm_dt_bias    = nullptr; // [gdn_v_heads]
@@ -128,10 +129,13 @@ struct MTPHeadWeights {
     PackedWeightMatrix hc_head_down;
     PackedWeightMatrix hc_head_up;
 
-    // Optional pruned-vocab W4 proposal head (top V_draft = 32768 rows of lm_head, ~20 MiB)
-    bool                 has_draft_lm_head = false;
-    int                  draft_vocab_size  = 0;
+    // Optional pruned-vocab W4 proposal head (top V_draft = 65536 rows of lm_head)
+    bool                 has_draft_lm_head    = false;
+    bool                 has_draft_token_embd = false;
+    int                  draft_vocab_size     = 0;
     PackedWeightMatrix   draft_lm_head;
+    PackedWeightMatrix   draft_token_embd;    // GPU-resident FR-Spec subset of token_embd (zero host syncs!)
+    const int32_t*       dev_draft_to_full    = nullptr;
     std::vector<int32_t> draft_to_full;
 
     size_t total_bytes = 0;

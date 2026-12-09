@@ -48,9 +48,28 @@ void w4_vnni2_linear_cpu(
         for (int nt = 0; nt < n_tiles; ++nt) {
             float acc_total[16] = {};
 
+            const bool compact_meta = (W.data_hi != nullptr && G == 32);
+            const int sb_tiles = K / 256;
+
             for (int g = 0; g < g_tiles; ++g) {
-                const half_t* sc_ptr  = W.scales + (static_cast<size_t>(nt) * g_tiles + g) * 16;
-                const half_t* szp_ptr = W.szps   + (static_cast<size_t>(nt) * g_tiles + g) * 16;
+                float sc_lane[16], szp_lane[16];
+                if (compact_meta) {
+                    const int sb = g >> 3;
+                    const half_t* d_ptr    = W.scales  + (static_cast<size_t>(nt) * sb_tiles + sb) * 16;
+                    const half_t* dmin_ptr = W.szps    + (static_cast<size_t>(nt) * sb_tiles + sb) * 16;
+                    const uint8_t* m_ptr   = W.data_hi + (static_cast<size_t>(nt) * g_tiles  + g)  * 32;
+                    for (int lane = 0; lane < 16; ++lane) {
+                        sc_lane[lane]  = d_ptr[lane].to_float()    * static_cast<float>(m_ptr[lane]);
+                        szp_lane[lane] = dmin_ptr[lane].to_float() * static_cast<float>(m_ptr[16 + lane]);
+                    }
+                } else {
+                    const half_t* sc_ptr  = W.scales + (static_cast<size_t>(nt) * g_tiles + g) * 16;
+                    const half_t* szp_ptr = W.szps   + (static_cast<size_t>(nt) * g_tiles + g) * 16;
+                    for (int lane = 0; lane < 16; ++lane) {
+                        sc_lane[lane]  = sc_ptr[lane].to_float();
+                        szp_lane[lane] = szp_ptr[lane].to_float();
+                    }
+                }
 
                 float acc_q[16] = {};
                 float x_sum = 0.0f;
@@ -78,8 +97,7 @@ void w4_vnni2_linear_cpu(
 
                 // Factored group dequantization: exact match to ESIMD kernel
                 for (int lane = 0; lane < 16; ++lane) {
-                    acc_total[lane] += acc_q[lane] * sc_ptr[lane].to_float()
-                                     + x_sum * szp_ptr[lane].to_float();
+                    acc_total[lane] += acc_q[lane] * sc_lane[lane] + x_sum * szp_lane[lane];
                 }
             }
 
@@ -357,12 +375,38 @@ void fused_swiglu_forward(
             float acc_gate[16] = {};
             float acc_up[16]   = {};
 
+            const bool compact_meta = (W_gu.data_hi != nullptr && G == 32);
+            const int sb_tiles = K / 256;
+
             for (int g = 0; g < g_tiles; ++g) {
-                const size_t meta_off = (static_cast<size_t>(nt) * g_tiles + g) * 32;
-                const half_t* sc_g  = W_gu.scales + meta_off;
-                const half_t* sc_u  = W_gu.scales + meta_off + 16;
-                const half_t* szp_g = W_gu.szps   + meta_off;
-                const half_t* szp_u = W_gu.szps   + meta_off + 16;
+                float sc_g_l[16], sc_u_l[16], szp_g_l[16], szp_u_l[16];
+                if (compact_meta) {
+                    const int sb = g >> 3;
+                    const size_t sb_off = (static_cast<size_t>(nt) * sb_tiles + sb) * 32;
+                    const half_t* d_g    = W_gu.scales + sb_off;
+                    const half_t* d_u    = W_gu.scales + sb_off + 16;
+                    const half_t* dmin_g = W_gu.szps   + sb_off;
+                    const half_t* dmin_u = W_gu.szps   + sb_off + 16;
+                    const uint8_t* mp    = W_gu.data_hi + (static_cast<size_t>(nt) * g_tiles + g) * 64;
+                    for (int lane = 0; lane < 16; ++lane) {
+                        sc_g_l[lane]  = d_g[lane].to_float()    * static_cast<float>(mp[lane]);
+                        szp_g_l[lane] = dmin_g[lane].to_float() * static_cast<float>(mp[16 + lane]);
+                        sc_u_l[lane]  = d_u[lane].to_float()    * static_cast<float>(mp[32 + lane]);
+                        szp_u_l[lane] = dmin_u[lane].to_float() * static_cast<float>(mp[48 + lane]);
+                    }
+                } else {
+                    const size_t meta_off = (static_cast<size_t>(nt) * g_tiles + g) * 32;
+                    const half_t* sc_g  = W_gu.scales + meta_off;
+                    const half_t* sc_u  = W_gu.scales + meta_off + 16;
+                    const half_t* szp_g = W_gu.szps   + meta_off;
+                    const half_t* szp_u = W_gu.szps   + meta_off + 16;
+                    for (int lane = 0; lane < 16; ++lane) {
+                        sc_g_l[lane]  = sc_g[lane].to_float();
+                        sc_u_l[lane]  = sc_u[lane].to_float();
+                        szp_g_l[lane] = szp_g[lane].to_float();
+                        szp_u_l[lane] = szp_u[lane].to_float();
+                    }
+                }
 
                 float acc_qg[16] = {};
                 float acc_qu[16] = {};
@@ -394,8 +438,8 @@ void fused_swiglu_forward(
                 }
 
                 for (int lane = 0; lane < 16; ++lane) {
-                    acc_gate[lane] += acc_qg[lane] * sc_g[lane].to_float() + x_sum * szp_g[lane].to_float();
-                    acc_up[lane]   += acc_qu[lane] * sc_u[lane].to_float() + x_sum * szp_u[lane].to_float();
+                    acc_gate[lane] += acc_qg[lane] * sc_g_l[lane] + x_sum * szp_g_l[lane];
+                    acc_up[lane]   += acc_qu[lane] * sc_u_l[lane] + x_sum * szp_u_l[lane];
                 }
             }
 
@@ -530,7 +574,10 @@ void gqa_attention_forward(
     half_t* O_out,
     const QwenModelConfig& cfg,
     int q_row_stride,
-    const int32_t* dev_start_pos) {
+    const int32_t* dev_start_pos,
+    const int32_t* sparse_blocks,
+    int num_sparse_blocks,
+    int sparse_block_size) {
 
     const int base_pos = dev_start_pos ? *dev_start_pos : start_pos;
     const int H_q     = cfg.num_q_heads;
@@ -539,6 +586,7 @@ void gqa_attention_forward(
     const int g_ratio = cfg.gqa_ratio();
     const int stride  = (q_row_stride > 0) ? q_row_stride : (H_q * D);
     const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(D));
+    const bool use_sparse  = (sparse_blocks != nullptr && num_sparse_blocks > 0 && sparse_block_size > 0);
 
     std::vector<float> k_buf(D);
     std::vector<float> v_buf(D);
@@ -556,8 +604,8 @@ void gqa_attention_forward(
             std::vector<float> l_stat(g_ratio, 0.0f);
             std::vector<float> o_acc(g_ratio * D, 0.0f);
 
-            for (int t = 0; t < total_kv; ++t) {
-                // Load K and V ONCE per KV head and reuse across all g_ratio queries
+            auto attend_token = [&](int t) {
+                if (t < 0 || t >= total_kv) return;
                 kv_cache.read_head_k(kv_layer_idx, t, h_kv, k_buf.data());
                 kv_cache.read_head_v(kv_layer_idx, t, h_kv, v_buf.data());
 
@@ -580,6 +628,19 @@ void gqa_attention_forward(
                     }
                     m_stat[g] = m_new;
                     l_stat[g] = l_new;
+                }
+            };
+
+            if (use_sparse) {
+                for (int bi = 0; bi < num_sparse_blocks; ++bi) {
+                    int b_start = sparse_blocks[bi] * sparse_block_size;
+                    for (int sub = 0; sub < sparse_block_size; ++sub) {
+                        attend_token(b_start + sub);
+                    }
+                }
+            } else {
+                for (int t = 0; t < total_kv; ++t) {
+                    attend_token(t);
                 }
             }
 
@@ -674,6 +735,7 @@ void moe_grouped_decode_forward(
         gu.orig_K     = H;
         gu.group_size = table.group_size;
         gu.data       = table.gu_data[expert_id];
+        gu.data_hi    = table.gu_hi ? table.gu_hi[expert_id] : nullptr;
         gu.scales     = table.gu_scales[expert_id];
         gu.szps       = table.gu_szps[expert_id];
         fused_swiglu_forward(ctx, X_norm, gu, Y_mid_scratch + static_cast<size_t>(slot) * N_ff, 1);
@@ -806,6 +868,7 @@ void moe_grouped_batched_forward(
         gu.orig_K     = H;
         gu.group_size = table.group_size;
         gu.data       = table.gu_data[e];
+        gu.data_hi    = table.gu_hi ? table.gu_hi[e] : nullptr;
         gu.scales     = table.gu_scales[e];
         gu.szps       = table.gu_szps[e];
         fused_swiglu_forward(ctx, x_gather.data(), gu, inter_buf + static_cast<size_t>(start) * N_ff, cnt);
@@ -844,6 +907,7 @@ void moe_grouped_batched_forward(
         gu.orig_K     = H;
         gu.group_size = table.group_size;
         gu.data       = table.gu_data[e];
+        gu.data_hi    = table.gu_hi ? table.gu_hi[e] : nullptr;
         gu.scales     = table.gu_scales[e];
         gu.szps       = table.gu_szps[e];
         half_t* sh_inter = inter_buf + static_cast<size_t>(total_pairs) * N_ff;
@@ -1001,6 +1065,47 @@ void qwen4_gdn_prefill_chunk(
     }
 }
 
+void qwen4_qsa_build_block_summaries(
+    ExecContext& /*ctx*/,
+    const PagedKVCache& kv_cache,
+    int kv_layer_idx,
+    int num_blocks,
+    int block_size,
+    const QwenModelConfig& cfg,
+    int8_t* idx_k_blocks,
+    half_t* idx_k_scales) {
+    const int D = cfg.head_dim;
+    const int dim_sum = std::min(128, D);
+    const int H_kv = cfg.num_kv_heads;
+    std::vector<float> k_buf(D);
+    std::vector<float> avg(128, 0.0f);
+    for (int b = 0; b < num_blocks; ++b) {
+        std::fill(avg.begin(), avg.end(), 0.0f);
+        int cnt = 0;
+        for (int sub = 0; sub < block_size; ++sub) {
+            int t = b * block_size + sub;
+            for (int h = 0; h < H_kv; ++h) {
+                kv_cache.read_head_k(kv_layer_idx, t, h, k_buf.data());
+                for (int d = 0; d < dim_sum; ++d) avg[d] += k_buf[d];
+                ++cnt;
+            }
+        }
+        float inv_c = (cnt > 0) ? (1.0f / static_cast<float>(cnt)) : 1.0f;
+        float amax = 0.0f;
+        for (int d = 0; d < 128; ++d) {
+            avg[d] *= inv_c;
+            amax = std::max(amax, std::fabs(avg[d]));
+        }
+        float sc = (amax > 1e-8f) ? (amax / 127.0f) : 1.0f;
+        float inv_sc = 1.0f / sc;
+        idx_k_scales[b] = half_t::from_float(sc);
+        for (int d = 0; d < 128; ++d) {
+            int q = static_cast<int>(std::lround(avg[d] * inv_sc));
+            idx_k_blocks[static_cast<size_t>(b) * 128 + d] = static_cast<int8_t>(std::clamp(q, -127, 127));
+        }
+    }
+}
+
 void qwen4_qsa_indexer_topk(
     ExecContext& /*ctx*/,
     const half_t* idx_q,
@@ -1086,13 +1191,25 @@ void embedding_lookup(
             const int lane    = tok % 16;
             const int k_tiles = embd.K / 16;
             const int g_tiles = embd.K / embd.group_size;
+            const int sb_tiles = embd.K / 256;
+            const bool compact_meta = (embd.data_hi != nullptr && embd.group_size == 32);
             for (int k = 0; k < H; ++k) {
                 int kt   = k / 16;
                 int k_in = k % 16;
                 int d_s  = k_in / 2;
                 int g    = k / embd.group_size;
-                float sc  = embd.scales[(static_cast<size_t>(nt) * g_tiles + g) * 16 + lane].to_float();
-                float szp = embd.szps[(static_cast<size_t>(nt) * g_tiles + g) * 16 + lane].to_float();
+                float sc, szp;
+                if (compact_meta) {
+                    int sb = g >> 3;
+                    float d    = embd.scales[(static_cast<size_t>(nt) * sb_tiles + sb) * 16 + lane].to_float();
+                    float dmin = embd.szps[(static_cast<size_t>(nt) * sb_tiles + sb) * 16 + lane].to_float();
+                    const uint8_t* mp = embd.data_hi + (static_cast<size_t>(nt) * g_tiles + g) * 32;
+                    sc  = d    * static_cast<float>(mp[lane]);
+                    szp = dmin * static_cast<float>(mp[16 + lane]);
+                } else {
+                    sc  = embd.scales[(static_cast<size_t>(nt) * g_tiles + g) * 16 + lane].to_float();
+                    szp = embd.szps[(static_cast<size_t>(nt) * g_tiles + g) * 16 + lane].to_float();
+                }
                 uint8_t b = embd.data[(static_cast<size_t>(nt) * k_tiles + kt) * 128 + d_s * 16 + lane];
                 uint8_t q = (k_in & 1) ? (b >> 4) : (b & 0x0F);
                 dst[k] = half_t::from_float(static_cast<float>(q) * sc + szp);
@@ -1407,12 +1524,14 @@ void qwen4_gdn_step_full(
     float* specla_dec,
     const int32_t* dev_specla_commit_count,
     const int32_t* dev_specla_bank,
-    size_t specla_k_bank_stride) {
+    size_t specla_k_bank_stride,
+    int ab_stride) {
 
     const int D = head_dim, h_k = num_k_heads, h_v = num_v_heads;
     const int qk_d = h_k * D, v_d = h_v * D, C = 2 * qk_d + v_d, hist = d_conv - 1;
     const int eff_qkv_stride = (qkv_stride > 0) ? qkv_stride : C;
     const int eff_z_stride   = (z_stride > 0)   ? z_stride   : v_d;
+    const int eff_ab_stride  = (ab_stride > 0)  ? ab_stride  : h_v;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(D));
     const size_t s_stride = state_slot_stride ? state_slot_stride : (static_cast<size_t>(h_v) * D * D);
     const size_t c_stride = conv_slot_stride  ? conv_slot_stride  : (static_cast<size_t>(C) * std::max(1, hist));
@@ -1437,8 +1556,8 @@ void qwen4_gdn_step_full(
     for (int m = 0; m < M; ++m) {
         const half_t* qkv_m = qkv_in + static_cast<size_t>(m) * eff_qkv_stride;
         const half_t* z_m   = z_in   + static_cast<size_t>(m) * eff_z_stride;
-        const half_t* al_m  = raw_alpha + static_cast<size_t>(m) * h_v;
-        const half_t* be_m  = raw_beta  + static_cast<size_t>(m) * h_v;
+        const half_t* al_m  = raw_alpha + static_cast<size_t>(m) * eff_ab_stride;
+        const half_t* be_m  = raw_beta  + static_cast<size_t>(m) * eff_ab_stride;
         half_t*       out_m = o_out  + static_cast<size_t>(m) * v_d;
 
         const float* src_cs_base = (src_slots && dst_slots) ? (conv_state + static_cast<size_t>(src_slots[m]) * c_stride) : conv_state;

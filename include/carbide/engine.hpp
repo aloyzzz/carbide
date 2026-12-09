@@ -13,9 +13,12 @@
 #include "carbide/types.hpp"
 
 #include <array>
+#include <condition_variable>
 #include <functional>
 #include <future>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace carbide {
@@ -64,6 +67,9 @@ struct SelfTestReport {
 class QwenEngine {
 public:
     QwenEngine() = default;
+    ~QwenEngine();
+    QwenEngine(const QwenEngine&) = delete;
+    QwenEngine& operator=(const QwenEngine&) = delete;
 
     // Initialize from a synthetic Q4_K_M / Q4_K_L quantized model (for testing & benchmarking)
     bool init_synthetic(const QwenModelConfig& cfg, uint32_t seed = 1337);
@@ -166,6 +172,7 @@ private:
     int32_t forward_decode_sampled(int32_t token_id, int pos, const SamplingConfig& sampling, uint64_t& rng_state);
     void lookup_embeddings_to_device(const int32_t* tokens, int M, half_t* dst_device);
     int32_t mtp_draft_next(int32_t token_id, int mtp_pos, half_t* h_state_inout, float* out_max_prob = nullptr);
+    std::vector<int32_t> mtp_draft_k(int32_t first_token_id, int start_pos, int k_draft, half_t* h_state_inout);
     void flush_pending_gdn_specla();
 
 #ifdef CARBIDE_USE_SYCL
@@ -181,6 +188,7 @@ private:
     static constexpr int VERIFY_GRAPH_CACHE_MAX = 8; // independent captured graphs for M=1..8
     std::array<DecodeGraphCapture, VERIFY_GRAPH_CACHE_MAX + 1> verify_graphs_;
     DecodeGraphCapture mtp_draft_graph_;
+    std::array<DecodeGraphCapture, VERIFY_GRAPH_CACHE_MAX> mtp_draft_k_graphs_;
     MoEBatchedScratch  moe_batched_scratch_;
     VerifyParams       host_verify_params_{};
     VerifyParams*      dev_verify_params_ = nullptr;
@@ -231,6 +239,13 @@ private:
     half_t*  buf_mtp_h_        = nullptr; // [H] committed/draft hidden state
     half_t*  buf_mtp_eh_       = nullptr; // [2 * H] concat [norm(emb), norm(h)]
     half_t*  buf_mtp_tmp_      = nullptr; // [H]
+    int32_t* buf_mtp_draft_ids_= nullptr; // [MAX_VERIFY_SPEC] on-device multi-step draft output IDs
+    int32_t* buf_mtp_step_pos_ = nullptr; // [MAX_VERIFY_SPEC] on-device per-step KV positions for k-step graph
+    // Qwen4 QSA long-context sparse indexer scratch (active when seq_len > 2560)
+    int8_t*  buf_qsa_k_blk_    = nullptr; // [max_qsa_blocks, 128]
+    half_t*  buf_qsa_k_sc_     = nullptr; // [max_qsa_blocks]
+    int32_t* buf_qsa_sel_      = nullptr; // [512] selected 4-token block indices
+    int      qsa_max_blocks_   = 0;
     half_t*  buf_batch_logits_ = nullptr; // [MAX_VERIFY_SPEC, vocab_size]
     // GPU Argmax scratchpads (reads back only 4-8 bytes per greedy decode/draft step!)
     float*   buf_argmax_val_    = nullptr; // [MAX_VERIFY_SPEC * 2048] partial max values
@@ -251,10 +266,26 @@ private:
         half_t   vals[128];
     };
     std::vector<PLECacheEntry> ple_row_cache_;
-    // Async PLE prefetch state for overlapping host lookups with GPU MTP drafting
-    std::array<std::future<void>, MAX_VERIFY_SPEC> ple_prefetch_futs_;
-    std::array<int32_t, MAX_VERIFY_SPEC>           ple_prefetch_toks_{};
-    int                                            ple_prefetch_count_ = 0;
+    // Persistent PLE prefetch worker (uses 1M-slot ple_row_cache_ with zero thread-spawn overhead!)
+    struct PLEJob {
+        int32_t tok = 0, prev0 = -1, prev1 = -1;
+        half_t* dst = nullptr;
+    };
+    void start_ple_worker();
+    void stop_ple_worker();
+    void drain_ple_worker();
+    std::thread                        ple_worker_;
+    std::mutex                         ple_mu_;
+    std::condition_variable            ple_cv_in_;
+    std::condition_variable            ple_cv_done_;
+    std::array<PLEJob, MAX_VERIFY_SPEC> ple_jobs_{};
+    int                                ple_jobs_head_ = 0;
+    int                                ple_jobs_tail_ = 0;
+    int                                ple_jobs_queued_ = 0;
+    int                                ple_jobs_inflight_ = 0;
+    bool                               ple_worker_stop_ = false;
+    std::array<int32_t, MAX_VERIFY_SPEC> ple_prefetch_toks_{};
+    int                                  ple_prefetch_count_ = 0;
     // Single-user prefix-reuse checkpoint state
     std::vector<int32_t> cached_prompt_tokens_;
     std::vector<float>   cached_prompt_logits_;
@@ -274,6 +305,8 @@ private:
     bool verify_graph_any_ok_    = false;
     bool mtp_draft_graph_tried_  = false;
     bool mtp_draft_graph_ok_     = false;
+    std::array<bool, VERIFY_GRAPH_CACHE_MAX> mtp_draft_k_graph_tried_{};
+    std::array<bool, VERIFY_GRAPH_CACHE_MAX> mtp_draft_k_graph_ok_{};
     bool force_mtp_mismatch_     = false;
     float mtp_conf_threshold_    = 0.0f;
 

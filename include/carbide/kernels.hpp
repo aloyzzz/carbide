@@ -18,11 +18,12 @@ namespace carbide {
 // ============================================================================
 struct MoELayerDeviceTable {
     const uint8_t**  gu_data   = nullptr; // [num_experts + 1] (last slot = shared if bundled)
+    const uint8_t**  gu_hi     = nullptr; // populated for compact W4_B60_SWIGLU_VNNI2_G32 metadata
     const half_t**   gu_scales = nullptr;
     const half_t**   gu_szps   = nullptr;
 
     const uint8_t**  dn_data   = nullptr;
-    const uint8_t**  dn_hi     = nullptr; // populated if down_format == Q6_K_B60_VNNI2
+    const uint8_t**  dn_hi     = nullptr; // populated for Q6_K_B60_VNNI2 or compact W4_B60_VNNI2_G32
     const half_t**   dn_scales = nullptr;
     const half_t**   dn_szps   = nullptr;
 
@@ -34,6 +35,7 @@ struct MoELayerDeviceTable {
 
     // Host-side copies of the shared expert's device pointers (for 2D-tiled prefill unbundling)
     const uint8_t* sh_gu_data   = nullptr;
+    const uint8_t* sh_gu_hi     = nullptr;
     const half_t*  sh_gu_scales = nullptr;
     const half_t*  sh_gu_szps   = nullptr;
     const uint8_t* sh_dn_data   = nullptr;
@@ -132,7 +134,10 @@ void gqa_attention_forward(
     half_t* O_out,             // [M, H_q * D]
     const QwenModelConfig& cfg,
     int q_row_stride = 0,
-    const int32_t* dev_start_pos = nullptr);
+    const int32_t* dev_start_pos = nullptr,
+    const int32_t* sparse_blocks = nullptr,
+    int num_sparse_blocks = 0,
+    int sparse_block_size = 4);
 
 // 6. MoE Router Top-K Softmax (Device-side on B60, zero host readback)
 // If shared_gate_inp != nullptr and x_norm != nullptr, computes sigmoid(dot(x_norm, shared_gate_inp))
@@ -215,7 +220,17 @@ void qwen4_gdn_prefill_chunk(
     const uint32_t* dst_slots = nullptr,
     size_t state_slot_stride = 0);
 
-// 11. Qwen4 Two-Stage QSA Sparse Indexer Top-K Block Selection
+// 11. Qwen4 Two-Stage QSA Sparse Indexer Block Summary & Top-K Block Selection
+void qwen4_qsa_build_block_summaries(
+    ExecContext& ctx,
+    const PagedKVCache& kv_cache,
+    int kv_layer_idx,
+    int num_blocks,
+    int block_size,
+    const QwenModelConfig& cfg,
+    int8_t* idx_k_blocks,      // [num_blocks, 128]
+    half_t* idx_k_scales);     // [num_blocks]
+
 void qwen4_qsa_indexer_topk(
     ExecContext& ctx,
     const half_t* idx_q,       // [4, 128]
@@ -380,7 +395,8 @@ void qwen4_gdn_step_full(
     float* specla_dec = nullptr,
     const int32_t* dev_specla_commit_count = nullptr,
     const int32_t* dev_specla_bank = nullptr,
-    size_t specla_k_bank_stride = 0);
+    size_t specla_k_bank_stride = 0,
+    int ab_stride = 0);
 
 // Flush pending SpecLA deferred rank-1 updates into durable GDN state_s
 void qwen4_gdn_specla_commit(
@@ -453,14 +469,16 @@ void launch_qwen_w4a16_gemm_b60(
     const sycl::half* A, const uint8_t* W_packed,
     const sycl::half* Scales, const sycl::half* Szps,
     const sycl::half* Bias, const sycl::half* Residual,
-    sycl::half* C_out, int M, int N, int K);
+    sycl::half* C_out, int M, int N, int K,
+    const uint8_t* Meta_u8 = nullptr);
 
 template <int GROUP_SIZE>
 void launch_qwen_w4a16_fused_swiglu_gemm_b60(
     sycl::queue& q,
     const sycl::half* X, const uint8_t* W_gu_packed,
     const sycl::half* Scales_gu, const sycl::half* Szps_gu,
-    sycl::half* Y_out, int M, int N_ff, int K);
+    sycl::half* Y_out, int M, int N_ff, int K,
+    const uint8_t* Meta_gu_u8 = nullptr);
 
 template <int GROUP_SIZE>
 void launch_qwen_w4a8_gemm_b60(
@@ -469,6 +487,15 @@ void launch_qwen_w4a8_gemm_b60(
     const uint8_t* W_vnni4, const sycl::half* W_scales,
     const sycl::half* Bias, const sycl::half* Residual,
     sycl::half* C_out, int M, int N, int K);
+
+// On-the-fly W4_B60_VNNI2_G32 -> s8 DPAS prefill (197 INT8 TOPS, zero extra weight copy, exact asymmetric szp)
+void launch_qwen_w4a16_as_w4a8_prefill_b60(
+    sycl::queue& q,
+    const int8_t* A_i8, const float* A_scales,
+    const uint8_t* W_vnni2, const sycl::half* Scales, const sycl::half* Szps,
+    const sycl::half* Bias, const sycl::half* Residual,
+    sycl::half* C_out, int M, int N, int K,
+    const uint8_t* Meta_u8 = nullptr);
 
 void launch_qwen_q6k_gemm_b60(
     sycl::queue& q,
@@ -508,7 +535,8 @@ void launch_moe_grouped_swiglu_b60(
     const int32_t* sorted_pair_idx,
     sycl::half* inter_buf,
     int32_t M, int32_t num_experts, int32_t top_k, bool include_shared,
-    int32_t hidden_size, int32_t ffn_dim);
+    int32_t hidden_size, int32_t ffn_dim,
+    const uint8_t* const* gu_hi_ptrs = nullptr);
 
 template <int GROUP_SIZE>
 void launch_moe_grouped_down_w4_b60(
@@ -524,7 +552,8 @@ void launch_moe_grouped_down_w4_b60(
     const int32_t* sorted_pair_idx,
     sycl::half* pair_out,
     int32_t M, int32_t num_experts, int32_t top_k, bool include_shared,
-    int32_t hidden_size, int32_t ffn_dim);
+    int32_t hidden_size, int32_t ffn_dim,
+    const uint8_t* const* dn_hi_ptrs = nullptr);
 
 void launch_moe_grouped_down_q6k_b60(
     sycl::queue& q,
@@ -555,7 +584,8 @@ void launch_qwen_w4a16_decode_splitk_b60(
     const sycl::half* X, const uint8_t* W_packed,
     const sycl::half* Scales, const sycl::half* Szps,
     const sycl::half* Bias, const sycl::half* Residual,
-    sycl::half* Y_out, int N, int K);
+    sycl::half* Y_out, int N, int K,
+    const uint8_t* Meta_u8 = nullptr);
 
 template <int GROUP_SIZE>
 void launch_qwen_w4a16_decode_nosplit_b60(
@@ -563,7 +593,8 @@ void launch_qwen_w4a16_decode_nosplit_b60(
     const sycl::half* X, const uint8_t* W_packed,
     const sycl::half* Scales, const sycl::half* Szps,
     const sycl::half* Bias, const sycl::half* Residual,
-    sycl::half* Y_out, int N, int K);
+    sycl::half* Y_out, int N, int K,
+    const uint8_t* Meta_u8 = nullptr);
 
 template <int GROUP_SIZE>
 void launch_qwen_w4a16_decode_nosplit_argmax_b60(
@@ -574,14 +605,37 @@ void launch_qwen_w4a16_decode_nosplit_argmax_b60(
     int N, int K, int vocab_size,
     float* partial_vals, int32_t* partial_idxs,
     int32_t* out_id,
-    float* partial_sums = nullptr, float* out_max_prob = nullptr);
+    float* partial_sums = nullptr, float* out_max_prob = nullptr,
+    const uint8_t* Meta_u8 = nullptr);
+
+template <int GROUP_SIZE>
+void launch_qwen_w4a16_decode_nosplit_batch_b60(
+    sycl::queue& q,
+    const sycl::half* X, const uint8_t* W_packed,
+    const sycl::half* Scales, const sycl::half* Szps,
+    const sycl::half* Bias, const sycl::half* Residual,
+    sycl::half* Y_out, int M, int N, int K,
+    const uint8_t* Meta_u8 = nullptr);
+
+template <int GROUP_SIZE>
+void launch_qwen_w4a16_decode_nosplit_batch_argmax_b60(
+    sycl::queue& q,
+    const sycl::half* X, const uint8_t* W_packed,
+    const sycl::half* Scales, const sycl::half* Szps,
+    const sycl::half* Bias,
+    int M, int N, int K, int vocab_size,
+    float* partial_vals, int32_t* partial_idxs,
+    int32_t* out_ids,
+    float* partial_sums = nullptr, float* out_max_prob = nullptr,
+    const uint8_t* Meta_u8 = nullptr);
 
 template <int SPLIT_K, int GROUP_SIZE>
 void launch_qwen_w4a16_fused_swiglu_decode_b60(
     sycl::queue& q,
     const sycl::half* X, const uint8_t* W_gu_packed,
     const sycl::half* Scales_gu, const sycl::half* Szps_gu,
-    sycl::half* Y_out, int N_ff, int K);
+    sycl::half* Y_out, int N_ff, int K,
+    const uint8_t* Meta_gu_u8 = nullptr);
 
 template <int SPLIT_K, int GROUP_SIZE>
 void launch_qwen_moe_swiglu_decode_b60(
@@ -592,7 +646,8 @@ void launch_qwen_moe_swiglu_decode_b60(
     const sycl::half* const* Gu_szp_ptrs,
     const int32_t* Topk_ids,
     sycl::half* Y_mid,
-    int num_experts, int top_k, bool include_shared, int N_ff, int K);
+    int num_experts, int top_k, bool include_shared, int N_ff, int K,
+    const uint8_t* const* Gu_hi_ptrs = nullptr);
 
 template <int SPLIT_K, int GROUP_SIZE>
 void launch_qwen_moe_down_reduce_w4_b60(
@@ -605,7 +660,8 @@ void launch_qwen_moe_down_reduce_w4_b60(
     const float* Topk_weights,
     const sycl::half* Residual,
     sycl::half* Y_out,
-    int num_experts, int top_k, bool include_shared, bool shared_gated, int H, int K);
+    int num_experts, int top_k, bool include_shared, bool shared_gated, int H, int K,
+    const uint8_t* const* Dn_hi_ptrs = nullptr);
 
 template <int SPLIT_K>
 void launch_qwen_moe_down_reduce_q6k_b60(

@@ -307,11 +307,11 @@ SelfTestReport run_startup_selftest(ExecContext& ctx) {
         tbl.shared_bundled = true;
         tbl.shared_gated   = false;
 
-        std::vector<const uint8_t*> gu_d(E + 1), dn_d(E + 1);
+        std::vector<const uint8_t*> gu_d(E + 1), gu_h(E + 1, nullptr), dn_d(E + 1), dn_h(E + 1, nullptr);
         std::vector<const half_t*> gu_s(E + 1), gu_z(E + 1), dn_s(E + 1), dn_z(E + 1);
         for (int e = 0; e <= E; ++e) {
-            gu_d[e] = gu_mats[e].data; gu_s[e] = gu_mats[e].scales; gu_z[e] = gu_mats[e].szps;
-            dn_d[e] = dn_mats[e].data; dn_s[e] = dn_mats[e].scales; dn_z[e] = dn_mats[e].szps;
+            gu_d[e] = gu_mats[e].data; gu_h[e] = gu_mats[e].data_hi; gu_s[e] = gu_mats[e].scales; gu_z[e] = gu_mats[e].szps;
+            dn_d[e] = dn_mats[e].data; dn_h[e] = dn_mats[e].data_hi; dn_s[e] = dn_mats[e].scales; dn_z[e] = dn_mats[e].szps;
         }
         auto up_ptrs = [&](auto& vec) {
             using P = typename std::decay_t<decltype(vec)>::value_type;
@@ -319,8 +319,10 @@ SelfTestReport run_startup_selftest(ExecContext& ctx) {
             arena.copy_from_host(p, vec.data(), vec.size() * sizeof(P));
             return p;
         };
-        tbl.gu_data = up_ptrs(gu_d); tbl.gu_scales = up_ptrs(gu_s); tbl.gu_szps = up_ptrs(gu_z);
-        tbl.dn_data = up_ptrs(dn_d); tbl.dn_scales = up_ptrs(dn_s); tbl.dn_szps = up_ptrs(dn_z);
+        tbl.gu_data = up_ptrs(gu_d); tbl.gu_hi = gu_h[0] ? up_ptrs(gu_h) : nullptr; tbl.gu_scales = up_ptrs(gu_s); tbl.gu_szps = up_ptrs(gu_z);
+        tbl.dn_data = up_ptrs(dn_d); tbl.dn_hi = dn_h[0] ? up_ptrs(dn_h) : nullptr; tbl.dn_scales = up_ptrs(dn_s); tbl.dn_szps = up_ptrs(dn_z);
+        tbl.sh_gu_data = gu_mats[E].data; tbl.sh_gu_hi = gu_mats[E].data_hi; tbl.sh_gu_scales = gu_mats[E].scales; tbl.sh_gu_szps = gu_mats[E].szps;
+        tbl.sh_dn_data = dn_mats[E].data; tbl.sh_dn_hi = dn_mats[E].data_hi; tbl.sh_dn_scales = dn_mats[E].scales; tbl.sh_dn_szps = dn_mats[E].szps;
 
         MoEBatchedScratch mbs;
         const int e_pad = 256;

@@ -76,8 +76,13 @@ RepackedTensorHost repack_q4_k_to_b60_vnni2_g32(const BlockQ4K* src, int N, int 
     out.group_size = 32;
 
     out.data.assign(static_cast<size_t>(n_tiles) * k_tiles * 128, 0);
-    out.scales.assign(static_cast<size_t>(n_tiles) * g_tiles * 16, half_t::from_float(0.0f));
-    out.szps.assign(static_cast<size_t>(n_tiles) * g_tiles * 16, half_t::from_float(0.0f));
+    // Compact lossless Q4_K super-block metadata (0.578125 B/w vs 0.625 B/w, -37.5% metadata / -7.5% total):
+    //   scales  = [n_tiles, nb_row, 16] FP16 super-block d
+    //   szps    = [n_tiles, nb_row, 16] FP16 super-block -dmin
+    //   data_hi = [n_tiles, g_tiles, 32] uint8 ([sc_q[16], m_q[16]] per 32-weight group)
+    out.data_hi.assign(static_cast<size_t>(n_tiles) * g_tiles * 32, 0);
+    out.scales.assign(static_cast<size_t>(n_tiles) * nb_row * 16, half_t::from_float(0.0f));
+    out.szps.assign(static_cast<size_t>(n_tiles) * nb_row * 16, half_t::from_float(0.0f));
 
     std::vector<uint8_t> row_q(K);
 
@@ -92,6 +97,10 @@ RepackedTensorHost repack_q4_k_to_b60_vnni2_g32(const BlockQ4K* src, int N, int 
             const float dmin = b.dmin.to_float();
             const uint8_t* qs = b.qs;
 
+            const size_t sb_off = (static_cast<size_t>(nt) * nb_row + b_idx) * 16 + lane;
+            out.scales[sb_off] = half_t::from_float(d);
+            out.szps[sb_off]   = half_t::from_float(-dmin);
+
             int is = 0;
             for (int j = 0; j < 256; j += 64) {
                 uint8_t sc1, m1, sc2, m2;
@@ -100,10 +109,12 @@ RepackedTensorHost repack_q4_k_to_b60_vnni2_g32(const BlockQ4K* src, int N, int 
 
                 int g0 = b_idx * 8 + is;
                 int g1 = b_idx * 8 + is + 1;
-                out.scales[(nt * g_tiles + g0) * 16 + lane] = half_t::from_float(d * sc1);
-                out.szps  [(nt * g_tiles + g0) * 16 + lane] = half_t::from_float(-dmin * m1);
-                out.scales[(nt * g_tiles + g1) * 16 + lane] = half_t::from_float(d * sc2);
-                out.szps  [(nt * g_tiles + g1) * 16 + lane] = half_t::from_float(-dmin * m2);
+                const size_t m0 = (static_cast<size_t>(nt) * g_tiles + g0) * 32;
+                const size_t m1_off = (static_cast<size_t>(nt) * g_tiles + g1) * 32;
+                out.data_hi[m0 + lane]          = sc1;
+                out.data_hi[m0 + 16 + lane]     = m1;
+                out.data_hi[m1_off + lane]      = sc2;
+                out.data_hi[m1_off + 16 + lane] = m2;
 
                 const int k_base = b_idx * 256 + j;
                 for (int l = 0; l < 32; ++l) {
@@ -141,6 +152,7 @@ RepackedTensorHost repack_q4_k_swiglu_b60_vnni2_g32(
     const int n_tiles = g.N / 16;
     const int k_tiles = g.K / 16;
     const int g_tiles = g.K / 32;
+    const int nb_row  = g.K / 256;
 
     RepackedTensorHost out;
     out.name       = name;
@@ -152,8 +164,9 @@ RepackedTensorHost repack_q4_k_swiglu_b60_vnni2_g32(
     out.group_size = 32;
 
     out.data.resize(static_cast<size_t>(n_tiles) * k_tiles * 256);
-    out.scales.resize(static_cast<size_t>(n_tiles) * g_tiles * 32);
-    out.szps.resize(static_cast<size_t>(n_tiles) * g_tiles * 32);
+    out.data_hi.resize(static_cast<size_t>(n_tiles) * g_tiles * 64);
+    out.scales.resize(static_cast<size_t>(n_tiles) * nb_row * 32);
+    out.szps.resize(static_cast<size_t>(n_tiles) * nb_row * 32);
 
     // Interleave [0..127] = Gate tile, [128..255] = Up tile
     for (int nt = 0; nt < n_tiles; ++nt) {
@@ -164,8 +177,14 @@ RepackedTensorHost repack_q4_k_swiglu_b60_vnni2_g32(
             std::memcpy(out.data.data() + dst_off + 128, u.data.data() + src_off, 128);
         }
         for (int gt = 0; gt < g_tiles; ++gt) {
-            size_t src_off = (static_cast<size_t>(nt) * g_tiles + gt) * 16;
-            size_t dst_off = (static_cast<size_t>(nt) * g_tiles + gt) * 32;
+            size_t src_off = (static_cast<size_t>(nt) * g_tiles + gt) * 32;
+            size_t dst_off = (static_cast<size_t>(nt) * g_tiles + gt) * 64;
+            std::memcpy(out.data_hi.data() + dst_off,      g.data_hi.data() + src_off, 32);
+            std::memcpy(out.data_hi.data() + dst_off + 32, u.data_hi.data() + src_off, 32);
+        }
+        for (int sb = 0; sb < nb_row; ++sb) {
+            size_t src_off = (static_cast<size_t>(nt) * nb_row + sb) * 16;
+            size_t dst_off = (static_cast<size_t>(nt) * nb_row + sb) * 32;
             std::memcpy(out.scales.data() + dst_off,      g.scales.data() + src_off, 16 * sizeof(half_t));
             std::memcpy(out.scales.data() + dst_off + 16, u.scales.data() + src_off, 16 * sizeof(half_t));
             std::memcpy(out.szps.data()   + dst_off,      g.szps.data()   + src_off, 16 * sizeof(half_t));
